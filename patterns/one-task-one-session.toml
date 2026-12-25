@@ -1,0 +1,6 @@
+title = "One task, one session"
+why = "Long sessions mix subjects, and old context starts to steer new work."
+you = "Start a new session when the subject changes."
+agent = "When I switch to an unrelated task, suggest a new session and offer a short handover note."
+metric = "long_sessions"
+above = 15

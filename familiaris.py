@@ -1,0 +1,578 @@
+"""Familiaris: a personal feedback loop for working with AI.
+
+collect -> note -> review -> try -> verdict -> apply, and a recall check a month later.
+Only counts and times are taken from the AI logs. Prompt text is read in memory and never stored.
+"""
+
+import argparse
+import difflib
+import json
+import os
+import plistlib
+import re
+import sqlite3
+import subprocess
+import sys
+import tomllib
+from collections import defaultdict
+from datetime import datetime, timedelta
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+DAY = 86400
+
+# Starting guesses, not science. Change them here.
+THIN_WORDS = 12          # an opening prompt shorter than this is "thin"
+LONG_SESSION = 25        # prompts in one session
+STRETCH_GAP = 30 * 60    # a pause longer than this ends a stretch
+LONG_STRETCH = 2 * 3600
+LATE_FROM, LATE_UNTIL = 22, 6
+ENOUGH = 10              # below this many cases, a percentage says nothing
+RECALL_AFTER = 30        # days
+
+METRICS = {  # every one of these is a percentage where lower is better
+    "thin_openers": f"Sessions opened with under {THIN_WORDS} words",
+    "corrections": "Prompts that correct the agent (rough guess)",
+    "stopped": "Prompts where you stopped or refused the agent",
+    "long_sessions": f"Sessions with over {LONG_SESSION} prompts",
+    "long_stretches": "Active days with over 2 hours without a break",
+    "late": f"Prompts between {LATE_FROM}:00 and {LATE_UNTIL:02}:00",
+    "agent_did_it": "Diary notes where the agent did the work",
+}
+
+# English, Dutch and French openings that usually mean "not like that".
+CORRECTION = re.compile(
+    r"\s*(no\b(?! (problem|worries|need|rush))|nope\b|wrong\b|undo\b|revert\b|not what\b"
+    r"|that'?s (not|wrong)\b|that is (not|wrong)\b|i (said|meant|asked)\b|you (forgot|missed)\b"
+    r"|nee\b|fout\b|dat is niet\b|dat klopt niet\b|ik (zei|bedoelde|vroeg)\b"
+    r"|non\b|ce n'est pas\b|pas ça\b|j'ai (dit|demandé)\b)",
+    re.IGNORECASE,
+)
+TAGGED = re.compile(r"<([a-zA-Z][\w-]*)\b[^>]*>.*?</\1>", re.DOTALL)
+
+
+# --- Storage ---------------------------------------------------------------
+
+def home() -> Path:
+    path = Path(os.environ.get("FAMILIARIS_HOME", Path.home() / ".familiaris")).expanduser()
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return path
+
+
+def open_db() -> sqlite3.Connection:
+    path = home() / "familiaris.db"
+    db = sqlite3.connect(path)
+    path.chmod(0o600)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS prompts (
+            id TEXT PRIMARY KEY, source TEXT, session TEXT, at REAL,
+            words INTEGER, opener INTEGER, correction INTEGER, stopped INTEGER);
+        CREATE TABLE IF NOT EXISTS notes (
+            id INTEGER PRIMARY KEY, at REAL, task TEXT, who TEXT, feel TEXT,
+            question TEXT, answer TEXT, recalled TEXT, recalled_at REAL);
+        CREATE TABLE IF NOT EXISTS trials (
+            id INTEGER PRIMARY KEY, pattern TEXT, start REAL, days INTEGER,
+            verdict TEXT, ended REAL);
+    """)
+    return db
+
+
+# --- Collect ---------------------------------------------------------------
+
+def read_jsonl(path):
+    with open(path, encoding="utf-8", errors="replace") as lines:
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:  # a log that is still being written
+                continue
+            if isinstance(row, dict):
+                yield row
+
+
+def seconds(stamp: str) -> float:
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+
+
+def is_scripted(folder) -> bool:
+    """Test runs start agents in a temporary folder. People rarely do."""
+    return bool(re.match(r"(/private)?(/tmp|/var/folders|/var/tmp)(/|$)", folder or ""))
+
+
+def measure(source, session, prompt_id, at, text):
+    """Turn a prompt into figures. This is the only place that sees its text."""
+    text = TAGGED.sub("", text).strip()  # context that the editor added
+    if not text:
+        return None
+    return {"id": f"{source}:{prompt_id}", "source": source, "session": session, "at": at,
+            "words": len(text.split()), "opener": 0,
+            "correction": int(bool(CORRECTION.match(text))), "stopped": 0}
+
+
+def read_claude(path):
+    prompts = []
+    for row in read_jsonl(path):
+        if row.get("type") != "user" or row.get("isSidechain") or row.get("isMeta"):
+            continue
+        content = (row.get("message") or {}).get("content") or ""
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+        blocks = [b for b in blocks if isinstance(b, dict)]
+        text = "\n".join(b.get("text") or "" for b in blocks if b.get("type") == "text")
+        results = [b for b in blocks if b.get("type") == "tool_result"]
+        refused = any(b.get("is_error") and "user doesn't want to proceed" in str(b.get("content"))
+                      for b in results)
+        if refused or text.startswith("[Request interrupted by user"):
+            if prompts:
+                prompts[-1]["stopped"] = 1
+            continue
+        origin = row.get("origin")
+        kind = origin.get("kind") if isinstance(origin, dict) else None
+        if (results or row.get("isCompactSummary") or row.get("promptSource") == "system"
+                or kind not in (None, "human") or is_scripted(row.get("cwd"))
+                or str(row.get("entrypoint")).startswith("sdk-")):
+            continue
+        prompt = measure("claude-code", row.get("sessionId"), row.get("uuid"),
+                         seconds(row["timestamp"]), text)
+        if prompt:
+            prompts.append(prompt)
+    return prompts
+
+
+def read_copilot(path):
+    prompts = []
+    for row in read_jsonl(path):
+        data = row.get("data") or {}
+        if row.get("type") == "session.start" and is_scripted((data.get("context") or {}).get("cwd")):
+            return []
+        denied = (row.get("type") == "permission.completed"
+                  and (data.get("result") or {}).get("kind") == "denied-interactively-by-user")
+        if row.get("type") == "abort" or denied:
+            if prompts:
+                prompts[-1]["stopped"] = 1
+        elif (row.get("type") == "user.message" and not row.get("agentId")
+              and data.get("source") in (None, "user") and not data.get("isAutopilotContinuation")):
+            prompt = measure("copilot-cli", path.parent.name, row.get("id"),
+                             seconds(row["timestamp"]), data.get("content") or "")
+            if prompt:
+                prompts.append(prompt)
+    return prompts
+
+
+def read_vscode(path):
+    """VS Code stores a chat as a start state (0), then sets (1) and pushes (2)."""
+    requests, session = [], path.stem
+    for row in read_jsonl(path):
+        kind, key, value = row.get("kind"), row.get("k") or [], row.get("v")
+        if kind == 0:
+            requests, session = list(value.get("requests") or []), value.get("sessionId", session)
+        elif kind == 2 and key == ["requests"]:
+            if row.get("i") is not None:
+                del requests[row["i"]:]
+            requests.extend(value or [])
+        elif (kind == 1 and len(key) == 3 and key[0] == "requests" and key[2] == "modelState"
+              and isinstance(key[1], int) and key[1] < len(requests)):
+            requests[key[1]]["modelState"] = value
+    prompts = []
+    for request in requests:
+        if request.get("isSystemInitiated") or not request.get("timestamp"):
+            continue
+        message = request.get("message") or {}
+        text = message if isinstance(message, str) else message.get("text") or ""
+        prompt = measure("vscode-chat", session, request.get("requestId"),
+                         request["timestamp"] / 1000, text)
+        if prompt:
+            prompt["stopped"] = int((request.get("modelState") or {}).get("value") == 2)
+            prompts.append(prompt)
+    return prompts
+
+
+def sources():
+    user = Path.home()
+    code = user / ("Library/Application Support/Code/User" if sys.platform == "darwin"
+                   else ".config/Code/User")
+    return [
+        ("claude-code", read_claude, (user / ".claude/projects").glob("*/*.jsonl")),
+        ("copilot-cli", read_copilot, (user / ".copilot/session-state").glob("*/events.jsonl")),
+        ("vscode-chat", read_vscode, code.glob("workspaceStorage/*/chatSessions/*.jsonl")),
+        ("vscode-chat", read_vscode, code.glob("globalStorage/emptyWindowChatSessions/*.jsonl")),
+    ]
+
+
+def collect(db):
+    found, skipped = defaultdict(int), 0
+    for source, reader, paths in sources():
+        found[source] += 0
+        for path in paths:
+            try:
+                prompts = reader(path)
+            except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
+                skipped += 1  # never print the content of a log
+                print(f"  skipped one {source} log: {type(error).__name__}", file=sys.stderr)
+                continue
+            if prompts:
+                min(prompts, key=lambda p: p["at"])["opener"] = 1
+            db.executemany(
+                "INSERT OR REPLACE INTO prompts VALUES "
+                "(:id, :source, :session, :at, :words, :opener, :correction, :stopped)", prompts)
+            found[source] += len(prompts)
+    db.commit()
+    return found, skipped
+
+
+# --- Figures ---------------------------------------------------------------
+
+def figures(db, start, end):
+    """Return counts, and per metric (percentage, number of cases)."""
+    rows = db.execute("SELECT * FROM prompts WHERE at >= ? AND at < ? ORDER BY at",
+                      (start, end)).fetchall()
+    notes = db.execute("SELECT who FROM notes WHERE at >= ? AND at < ?", (start, end)).fetchall()
+    sessions, days, stretch, previous = defaultdict(int), {}, 0, None
+    for row in rows:
+        sessions[row["session"]] += 1
+        stretch = stretch + row["at"] - previous if previous and row["at"] - previous <= STRETCH_GAP else 0
+        previous = row["at"]
+        day = datetime.fromtimestamp(row["at"]).date()
+        days[day] = max(days.get(day, 0), stretch)
+
+    def share(hits, items):
+        items = list(items)
+        return (100 * sum(map(bool, map(hits, items))) / len(items) if items else 0, len(items))
+
+    def is_late(row):
+        hour = datetime.fromtimestamp(row["at"]).hour
+        return hour >= LATE_FROM or hour < LATE_UNTIL
+
+    return {"prompts": len(rows), "sessions": len(sessions), "active days": len(days)}, {
+        "thin_openers": share(lambda r: r["words"] < THIN_WORDS, (r for r in rows if r["opener"])),
+        "corrections": share(lambda r: r["correction"], rows),
+        "stopped": share(lambda r: r["stopped"], rows),
+        "long_sessions": share(lambda n: n > LONG_SESSION, sessions.values()),
+        "long_stretches": share(lambda s: s > LONG_STRETCH, days.values()),
+        "late": share(is_late, rows),
+        "agent_did_it": share(lambda n: n["who"] == "agent", notes),
+    }
+
+
+def show(value):
+    percentage, cases = value
+    return f"{percentage:.0f}% of {cases}" if cases >= ENOUGH else f"too few ({cases})"
+
+
+def load_patterns():
+    patterns = {}
+    for path in sorted((ROOT / "patterns").glob("*.toml")):
+        pattern = tomllib.loads(path.read_text(encoding="utf-8"))
+        missing = {"title", "why", "you", "metric", "above"} - pattern.keys()
+        if missing or pattern["metric"] not in METRICS:
+            sys.exit(f"{path.name}: {'missing ' + ', '.join(sorted(missing)) if missing else 'unknown metric'}")
+        patterns[path.stem] = pattern
+    return patterns
+
+
+# --- Review ----------------------------------------------------------------
+
+def date(at):
+    return datetime.fromtimestamp(at).strftime("%d %b %Y")
+
+
+def open_trial(db):
+    return db.execute("SELECT * FROM trials WHERE verdict IS NULL").fetchone()
+
+
+def due_recalls(db, now):
+    return db.execute("SELECT * FROM notes WHERE question != '' AND recalled IS NULL AND at <= ? "
+                      "ORDER BY at", (now - RECALL_AFTER * DAY,)).fetchall()
+
+
+def compare_trial(db, trial, pattern, now):
+    span = trial["days"] * DAY
+    before = figures(db, trial["start"] - span, trial["start"])[1][pattern["metric"]]
+    after = figures(db, trial["start"], min(now, trial["start"] + span))[1][pattern["metric"]]
+    text = f"{METRICS[pattern['metric']]}: {show(before)} before, {show(after)} during."
+    if min(before[1], after[1]) < ENOUGH:
+        text += " Too few cases to say anything."
+    return text
+
+
+def review_text(db, days, now):
+    patterns = load_patterns()
+    counts, current = figures(db, now - days * DAY, now)
+    earlier_counts, earlier = figures(db, now - 2 * days * DAY, now - days * DAY)
+    out = [f"# Review, {date(now)}", "", f"The last {days} days, next to the {days} days before.", "",
+           "| | Now | Before |", "|---|---|---|"]
+    out += [f"| {name.capitalize()} | {counts[name]} | {earlier_counts[name]} |" for name in counts]
+    out += [f"| {label} | {show(current[key])} | {show(earlier[key])} |" for key, label in METRICS.items()]
+
+    out += ["", "## Worth trying", ""]
+    kept = {r["pattern"] for r in db.execute("SELECT pattern FROM trials WHERE verdict = 'keep'")}
+    hits = [(current[p["metric"]][0] / p["above"], name, p) for name, p in patterns.items()
+            if name not in kept and current[p["metric"]][1] >= ENOUGH
+            and current[p["metric"]][0] > p["above"]]
+    for _, name, pattern in sorted(hits, key=lambda hit: hit[0], reverse=True)[:3]:
+        out += [f"- **{pattern['title']}** (`{name}`): {show(current[pattern['metric']])}, "
+                f"the line is {pattern['above']}%. {pattern['you']}"]
+    if not hits:
+        out.append("Nothing stands out.")
+
+    out += ["", "## Open", ""]
+    trial = open_trial(db)
+    if trial and trial["pattern"] in patterns:
+        end = trial["start"] + trial["days"] * DAY
+        state = "ready for `verdict`" if now >= end else f"runs until {date(end)}"
+        out.append(f"- Trial `{trial['pattern']}` {state}. "
+                   + compare_trial(db, trial, patterns[trial["pattern"]], now))
+    recalls = due_recalls(db, now)
+    if recalls:
+        out.append(f"- Questions waiting for `recall`: {len(recalls)}.")
+    if not (trial or recalls):
+        out.append("Nothing is waiting.")
+
+    results = db.execute("SELECT who, COUNT(*) AS n, SUM(recalled = 'yes') AS yes FROM notes "
+                         "WHERE recalled IS NOT NULL GROUP BY who").fetchall()
+    if results:
+        out += ["", "## What stayed after a month", "", "| Who did the work | Remembered |", "|---|---|"]
+        out += [f"| {r['who']} | {r['yes']} of {r['n']} |" for r in results]
+    return "\n".join(out) + "\n"
+
+
+def save_review(text, now):
+    folder = home() / "reviews"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    path = folder / f"{datetime.fromtimestamp(now):%Y-%m-%d}.md"
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o600)
+    return path
+
+
+# --- Apply -----------------------------------------------------------------
+
+BEGIN, END = "<!-- familiaris:begin -->", "<!-- familiaris:end -->"
+
+
+def with_block(text, instructions):
+    """Replace only what is between the markers. No instructions means no block."""
+    if (text.count(BEGIN), text.count(END)) not in ((0, 0), (1, 1)) or text.find(END) < text.find(BEGIN):
+        raise ValueError("the familiaris markers in this file are damaged; repair them by hand")
+    block = "\n".join([BEGIN, "## How I want to work with you", "",
+                       *(f"- {line}" for line in instructions), END]) if instructions else ""
+    if BEGIN in text:
+        head, rest = text.split(BEGIN)
+        tail = rest.split(END)[1]
+        if block:
+            return head + block + tail
+        return head.rstrip("\n") + "\n" + tail.lstrip("\n") if head.strip() else tail.lstrip("\n")
+    if not block:
+        return text
+    return (text.rstrip("\n") + "\n\n" if text.strip() else "") + block + "\n"
+
+
+def active_instructions(db):
+    patterns = load_patterns()
+    names = [r["pattern"] for r in db.execute(
+        "SELECT DISTINCT pattern FROM trials WHERE verdict = 'keep' OR verdict IS NULL ORDER BY pattern")]
+    return [patterns[n]["agent"] for n in names if n in patterns and patterns[n].get("agent")]
+
+
+# --- Commands --------------------------------------------------------------
+
+def ask(question, choices=None):
+    while True:
+        answer = input(f"{question}{' (' + '/'.join(choices) + ')' if choices else ''}\n> ").strip()
+        if not choices or answer in choices:
+            return answer
+
+
+def cmd_collect(db, args, now):
+    found, skipped = collect(db)
+    for source, count in found.items():
+        print(f"{source}: {count} prompts")
+    if skipped:
+        print(f"{skipped} logs could not be read. A tool may have changed its format.")
+
+
+def cmd_note(db, args, now):
+    task = ask("What did you work on?")
+    who = ask("Who did the work?", ["me", "together", "agent"])
+    feel = ask("How do you feel afterwards?", ["better", "same", "worse"])
+    question = ask("One question your future self should be able to answer without AI. Empty to skip.")
+    answer = ask("And the answer?") if question else ""
+    db.execute("INSERT INTO notes (at, task, who, feel, question, answer) VALUES (?,?,?,?,?,?)",
+               (now, task, who, feel, question, answer))
+    db.commit()
+    print(f"Noted. I will ask again after {date(now + RECALL_AFTER * DAY)}." if question else "Noted.")
+
+
+def cmd_recall(db, args, now):
+    due = due_recalls(db, now)
+    if not due:
+        print(f"Nothing to recall. Questions come back after {RECALL_AFTER} days.")
+    for note in due:
+        print(f"\nFrom {date(note['at'])}. No AI, no searching.")
+        ask(note["question"])
+        print(f"You wrote then: {note['answer']}")
+        db.execute("UPDATE notes SET recalled = ?, recalled_at = ? WHERE id = ?",
+                   (ask("Did you still know it?", ["yes", "partly", "no"]), now, note["id"]))
+        db.commit()
+
+
+def cmd_review(db, args, now):
+    collect(db)
+    text = review_text(db, args.days, now)
+    print(text)
+    print(f"Saved in {save_review(text, now)}")
+
+
+def cmd_patterns(db, args, now):
+    for name, pattern in load_patterns().items():
+        print(f"{name}\n  {pattern['title']}. {pattern['you']}")
+
+
+def cmd_try(db, args, now):
+    patterns, trial = load_patterns(), open_trial(db)
+    if args.pattern not in patterns:
+        sys.exit(f"Unknown pattern. Choose from: {', '.join(patterns)}")
+    if trial:
+        sys.exit(f"`{trial['pattern']}` is still running. One change at a time, or you cannot tell what helped.")
+    db.execute("INSERT INTO trials (pattern, start, days) VALUES (?,?,?)", (args.pattern, now, args.days))
+    db.commit()
+    pattern = patterns[args.pattern]
+    print(f"{pattern['title']}, until {date(now + args.days * DAY)}.\nYou: {pattern['you']}")
+    if pattern.get("agent"):
+        print(f"Your agent: {pattern['agent']}\nRun `apply` to put that in its instructions.")
+
+
+def cmd_verdict(db, args, now):
+    trial, patterns = open_trial(db), load_patterns()
+    if not trial:
+        sys.exit("No trial is running.")
+    collect(db)
+    if trial["pattern"] in patterns:
+        print(compare_trial(db, trial, patterns[trial["pattern"]], now))
+    if not args.verdict:
+        print("Decide with `verdict keep` or `verdict drop`.")
+        return
+    end = trial["start"] + trial["days"] * DAY
+    if now < end and not args.early:
+        sys.exit(f"The trial runs until {date(end)}. Add --early to decide now.")
+    db.execute("UPDATE trials SET verdict = ?, ended = ? WHERE id = ?", (args.verdict, now, trial["id"]))
+    db.commit()
+    print(f"`{trial['pattern']}`: {args.verdict}. Run `apply` to update your agent's instructions.")
+
+
+def cmd_apply(db, args, now):
+    path = Path(args.to).expanduser().resolve()
+    old = path.read_text(encoding="utf-8") if path.exists() else ""
+    try:
+        new = with_block(old, active_instructions(db))
+    except ValueError as error:
+        sys.exit(f"{path}: {error}")
+    if new == old:
+        print(f"{path} is up to date.")
+        return
+    print("".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True), str(path), str(path))))
+    if not args.write:
+        print("Nothing changed yet. Add --write to save this.")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(new, encoding="utf-8")
+    print("Saved.")
+
+
+def cmd_daily(db, args, now):
+    collect(db)
+    saved = sorted((home() / "reviews").glob("*.md"))
+    waiting = []
+    if not saved or now - saved[-1].stat().st_mtime >= 7 * DAY:
+        save_review(review_text(db, 7, now), now)
+        waiting.append("a new review")
+        trial = open_trial(db)
+        if trial and now >= trial["start"] + trial["days"] * DAY:
+            waiting.append("a trial to judge")
+        if due_recalls(db, now):
+            waiting.append("something to recall")
+    if waiting:
+        message = "Waiting for you: " + ", ".join(waiting) + "."
+        print(message)
+        if sys.platform == "darwin":
+            subprocess.run(["osascript", "-e", f'display notification "{message}" with title "Familiaris"'],
+                           check=False)
+
+
+def cmd_schedule(db, args, now):
+    if sys.platform != "darwin":
+        sys.exit("Only macOS is supported. Elsewhere, run `familiaris.py daily` once a day from cron.")
+    label = "local.familiaris.daily"
+    path = Path.home() / "Library/LaunchAgents" / f"{label}.plist"
+    domain = f"gui/{os.getuid()}"
+    if args.remove:
+        subprocess.run(["launchctl", "bootout", f"{domain}/{label}"], check=False)
+        path.unlink(missing_ok=True)
+        print("Removed.")
+        return
+    log = str(home() / "daily.log")
+    job = plistlib.dumps({
+        "Label": label,
+        "ProgramArguments": [sys.executable, str(ROOT / "familiaris.py"), "daily"],
+        "EnvironmentVariables": {"FAMILIARIS_HOME": str(home())},
+        "StartCalendarInterval": {"Hour": 17, "Minute": 0},
+        "StandardOutPath": log, "StandardErrorPath": log,
+    })
+    print(f"{path}\n\n{job.decode()}")
+    if not args.write:
+        print("Nothing installed yet. Add --write to run this every day at 17:00.")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["launchctl", "bootout", f"{domain}/{label}"], check=False, capture_output=True)
+    path.write_bytes(job)
+    subprocess.run(["launchctl", "bootstrap", domain, str(path)], check=True)
+    print("Installed. Remove it with `schedule --remove`.")
+
+
+def positive(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return number
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="familiaris.py", description="A personal feedback loop for working with AI.")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def add(name, function, text):
+        command = commands.add_parser(name, help=text)
+        command.set_defaults(run=function)
+        return command
+
+    add("collect", cmd_collect, "read the local AI logs and keep only counts")
+    add("note", cmd_note, "write a short diary note")
+    add("review", cmd_review, "show the figures and what is worth trying").add_argument("--days", type=positive, default=7)
+    add("patterns", cmd_patterns, "list the changes you can try")
+    trying = add("try", cmd_try, "start a trial of one pattern")
+    trying.add_argument("pattern")
+    trying.add_argument("--days", type=positive, default=14)
+    verdict = add("verdict", cmd_verdict, "compare before and during, then keep or drop")
+    verdict.add_argument("verdict", nargs="?", choices=["keep", "drop"])
+    verdict.add_argument("--early", action="store_true")
+    applying = add("apply", cmd_apply, "put tried and kept patterns in your agent's instructions")
+    applying.add_argument("--to", default="~/.claude/CLAUDE.md")
+    applying.add_argument("--write", action="store_true")
+    add("recall", cmd_recall, "answer your own questions from a month ago")
+    add("daily", cmd_daily, "collect, and review once a week (for the schedule)")
+    schedule = add("schedule", cmd_schedule, "run `daily` automatically (macOS)")
+    schedule.add_argument("--write", action="store_true")
+    schedule.add_argument("--remove", action="store_true")
+
+    args = parser.parse_args(argv)
+    db = open_db()
+    try:
+        args.run(db, args, datetime.now().timestamp())
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("\nStopped. Nothing half-finished was saved.")
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    main()

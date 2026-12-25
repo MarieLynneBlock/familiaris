@@ -1,0 +1,6 @@
+title = "Plan before the walk"
+why = "Stopping an agent halfway costs more than changing its plan."
+you = "Ask for the plan first when a task has more than one step."
+agent = "For a task with several steps, show a short plan and wait for my go-ahead before you change anything."
+metric = "stopped"
+above = 10

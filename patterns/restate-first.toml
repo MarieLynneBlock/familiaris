@@ -1,0 +1,6 @@
+title = "Say it back"
+why = "Many corrections may mean that you and the agent had different tasks in mind."
+you = "Read the restated goal before the work starts, and correct it there."
+agent = "Before a change that touches more than one file, restate the goal in one line and name what you will leave alone."
+metric = "corrections"
+above = 10

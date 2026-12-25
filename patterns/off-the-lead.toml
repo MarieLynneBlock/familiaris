@@ -1,0 +1,5 @@
+title = "Off the lead"
+why = "An agent does not get tired, so nothing in the conversation tells you to stop."
+you = "Take a real break before two hours have passed. The agent can wait."
+metric = "long_stretches"
+above = 30

@@ -1,0 +1,7 @@
+[project]
+name = "familiaris"
+version = "0.1.0"
+description = "A personal feedback loop for working with AI: capture how you use it, try one change at a time, keep what helps."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []

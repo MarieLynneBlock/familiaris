@@ -1,0 +1,6 @@
+title = "My turn first"
+why = "What the agent did for you may not stay with you. The recall check tests exactly that."
+you = "Once a day, try it yourself for ten minutes before you ask."
+agent = "When I say \"my turn\", give me hints and questions, not the solution."
+metric = "agent_did_it"
+above = 60

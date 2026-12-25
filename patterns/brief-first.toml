@@ -1,0 +1,6 @@
+title = "Brief first"
+why = "A thin first prompt leaves the agent to guess the goal, and you to correct the guess."
+you = "Open with the goal, one limit and how you will know it is done."
+agent = "If my first message does not say what done looks like, ask me that in one question before you start."
+metric = "thin_openers"
+above = 40
