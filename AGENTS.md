@@ -5,9 +5,11 @@ Read [README.md](README.md) first. It describes the loop and the commands.
 ## Always
 
 - This repository is public. The user's diary and figures live in `~/.familiaris`.
-  Never copy them, or anything derived from them, into this repository.
-- Do not open `~/.familiaris` unless the user asks. Running a command opens it
-  too: see the tests file below for a safe way to try one.
+  Never copy them, or anything derived from them, into this repository. The one
+  exception is `diary.md`, which `diary` writes here and git ignores. Never
+  commit it or take it out of `.gitignore`.
+- Do not open `~/.familiaris` or `diary.md` unless the user asks. Running a
+  command opens the diary too: see the tests file below for a safe way to try one.
 - `collect` stores counts and times only. Never store or print prompt text,
   file paths, or project names from the logs.
 - `apply`, `schedule`: do not run them with `--write` unless the user asks.

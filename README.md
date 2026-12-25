@@ -79,6 +79,9 @@ cannot be read are counted and reported.
 ## Privacy
 
 Everything stays on your computer, in `~/.familiaris`, outside this repository.
+The one exception is `diary.md`: `diary` writes it in this folder so that you can
+read it in your editor. Git ignores it. Each run replaces it; use `--days 365` to
+look back further.
 Set `FAMILIARIS_HOME` to use another folder.
 
 From the logs it keeps, per prompt: the tool, session number, time, number of

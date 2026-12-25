@@ -26,4 +26,4 @@ HOME="$tmp" FAMILIARIS_HOME="$tmp/data" .venv/bin/python familiaris.py review
 
 If `.venv` does not exist, run the tests first; `uv` creates it.
 Do not try out `schedule --write` or `schedule --remove` this way: they change the
-real macOS schedule.
+real macOS schedule. Nor `diary`: it replaces the real `diary.md`.

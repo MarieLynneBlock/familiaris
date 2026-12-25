@@ -19,6 +19,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+DIARY = ROOT / "diary.md"  # private, and in .gitignore
 DAY = 86400
 
 # Starting guesses, not science. Change them here.
@@ -480,7 +481,12 @@ def cmd_review(db, args, now):
 
 def cmd_diary(db, args, now):
     collect(db)
-    print(diary_text(db, args.days, now))
+    text = diary_text(db, args.days, now)
+    print(text)
+    DIARY.touch(mode=0o600)
+    DIARY.chmod(0o600)
+    DIARY.write_text(text, encoding="utf-8")
+    print(f"Saved in {DIARY}")
 
 
 def cmd_patterns(db, args, now):

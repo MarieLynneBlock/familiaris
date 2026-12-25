@@ -27,6 +27,9 @@ class Case(unittest.TestCase):
         patch = mock.patch.dict(os.environ, {"HOME": folder.name, "FAMILIARIS_HOME": folder.name + "/data"})
         patch.start()
         self.addCleanup(patch.stop)
+        diary = mock.patch.object(f, "DIARY", self.folder / "diary.md")
+        diary.start()
+        self.addCleanup(diary.stop)
         self.db = f.open_db()
         self.addCleanup(self.db.close)
 
@@ -187,6 +190,11 @@ class Loop(Case):
 
     def test_diary_without_anything(self):
         self.assertIn("Nothing here yet.", self.run_command("diary"))
+        self.assertIn("Nothing here yet.", f.DIARY.read_text(encoding="utf-8"))
+        self.assertEqual(f.DIARY.stat().st_mode & 0o777, 0o600)
+
+    def test_git_ignores_the_diary(self):
+        subprocess.run(["git", "check-ignore", "-q", "diary.md"], cwd=ROOT, check=True)
 
     def test_patterns_are_valid(self):
         self.assertTrue(f.load_patterns())
