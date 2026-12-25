@@ -19,8 +19,9 @@ days with the seven before.
 
 | Step | Command | What happens |
 |---|---|---|
-| Capture | `collect` | Reads the logs. `review` and `verdict` do this for you |
+| Capture | `collect` | Reads the logs. `diary`, `review` and `verdict` do this for you |
 | Reflect | `note` | Asks a few short questions about what you just did |
+| Look back | `diary` | Shows each day: how much AI you used, with which tools, and your notes |
 | Look | `review` | Shows the figures and at most three patterns worth trying |
 | Change | `try brief-first` | Starts a 14-day trial of one pattern |
 | Implement | `apply` | Puts the pattern in your agent's instructions |

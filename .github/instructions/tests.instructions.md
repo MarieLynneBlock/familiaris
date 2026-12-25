@@ -16,8 +16,8 @@ applyTo: "tests/**/*.py"
 
 ## Trying a command by hand
 
-Every command opens the diary, and `collect`, `review`, `verdict` and `daily` also
-read the real logs. Use an empty home folder instead:
+Every command opens the diary, and `collect`, `diary`, `review`, `verdict` and
+`daily` also read the real logs. Use an empty home folder instead:
 
 ```bash
 tmp=$(mktemp -d)

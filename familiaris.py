@@ -345,6 +345,61 @@ def save_review(text, now):
     return path
 
 
+# --- Diary -----------------------------------------------------------------
+
+def plural(count, word):
+    return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+def diary_text(db, days, now):
+    """One entry per day, newest first. Answers stay hidden, or `recall` would be pointless."""
+    today = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
+    start = (today - timedelta(days=days - 1)).timestamp()
+    prompts, events = defaultdict(list), defaultdict(list)
+    tools = dict.fromkeys((name for name, _, _ in sources()), 0)
+
+    def day(at):
+        return datetime.fromtimestamp(at).date()
+
+    for row in db.execute("SELECT * FROM prompts WHERE at >= ? AND at <= ? ORDER BY at", (start, now)):
+        prompts[day(row["at"])].append(row)
+        tools[row["source"]] = tools.get(row["source"], 0) + 1
+    for note in db.execute("SELECT * FROM notes WHERE at >= ? AND at <= ?", (start, now)):
+        events[day(note["at"])].append(
+            (note["at"], f"{note['task'] or 'Untitled note'} (by: {note['who']}, felt: {note['feel']})"))
+    for note in db.execute("SELECT * FROM notes WHERE recalled_at >= ? AND recalled_at <= ?", (start, now)):
+        events[day(note["recalled_at"])].append(
+            (note["recalled_at"], f"Recalled \"{note['question']}\": {note['recalled']}"))
+    for trial in db.execute("SELECT * FROM trials"):
+        if start <= trial["start"] <= now:
+            events[day(trial["start"])].append((trial["start"], f"Started trial `{trial['pattern']}`"))
+        if trial["ended"] and start <= trial["ended"] <= now:
+            events[day(trial["ended"])].append(
+                (trial["ended"], f"Judged trial `{trial['pattern']}`: {trial['verdict']}"))
+
+    out = [f"# Diary, {date(start)} to {date(now)}", "",
+           f"AI used on {len(prompts)} of {plural(days, 'day')}. Prompts per tool: "
+           + ", ".join(f"{name} {count}" for name, count in tools.items()) + "."]
+    busiest = max(map(len, prompts.values()), default=0)
+    for when in sorted(prompts.keys() | events.keys(), reverse=True):
+        out += ["", f"## {when:%a %d %b %Y}", ""]
+        rows = prompts.get(when)
+        if rows:
+            first, last = (datetime.fromtimestamp(r["at"]).strftime("%H:%M") for r in (rows[0], rows[-1]))
+            used = ", ".join(sorted({r["source"] for r in rows}))
+            bar = "█" * max(1, round(20 * len(rows) / busiest))
+            out += [f"{bar} {plural(len(rows), 'prompt')} in "
+                    f"{plural(len({r['session'] for r in rows}), 'session')}, {first} to {last} ({used})"]
+        else:
+            out.append("No AI use collected.")
+        if when in events:
+            out.append("")
+            out += [f"- {text}" for _, text in sorted(events[when])]
+    if not (prompts or events):
+        out += ["", "Nothing here yet."]
+    return "\n".join(out) + "\n"
+
+
 # --- Apply -----------------------------------------------------------------
 
 BEGIN, END = "<!-- familiaris:begin -->", "<!-- familiaris:end -->"
@@ -421,6 +476,11 @@ def cmd_review(db, args, now):
     text = review_text(db, args.days, now)
     print(text)
     print(f"Saved in {save_review(text, now)}")
+
+
+def cmd_diary(db, args, now):
+    collect(db)
+    print(diary_text(db, args.days, now))
 
 
 def cmd_patterns(db, args, now):
@@ -548,6 +608,7 @@ def main(argv=None):
     add("collect", cmd_collect, "read the local AI logs and keep only counts")
     add("note", cmd_note, "write a short diary note")
     add("review", cmd_review, "show the figures and what is worth trying").add_argument("--days", type=positive, default=7)
+    add("diary", cmd_diary, "look back day by day").add_argument("--days", type=positive, default=14)
     add("patterns", cmd_patterns, "list the changes you can try")
     trying = add("try", cmd_try, "start a trial of one pattern")
     trying.add_argument("pattern")
