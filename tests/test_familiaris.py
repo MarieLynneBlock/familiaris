@@ -27,6 +27,9 @@ class Case(unittest.TestCase):
         patch = mock.patch.dict(os.environ, {"HOME": folder.name, "FAMILIARIS_HOME": folder.name + "/data"})
         patch.start()
         self.addCleanup(patch.stop)
+        diary = mock.patch.object(f, "DIARY", self.folder / "diary.md")
+        diary.start()
+        self.addCleanup(diary.stop)
         self.db = f.open_db()
         self.addCleanup(self.db.close)
 
@@ -166,6 +169,32 @@ class Loop(Case):
         with mock.patch("builtins.input", side_effect=["No idea", "no"]):
             self.assertIn("They hoot.", self.run_command("recall"))
         self.assertIn("| agent | 0 of 1 |", f.review_text(self.db, 7, datetime.now().timestamp()))
+
+    def test_diary_shows_days_newest_first_and_hides_answers(self):
+        self.add(1, NOON - f.DAY, source="claude-code")
+        self.add(2, NOON, source="vscode-chat")
+        self.add(3, NOON + 3600, source="vscode-chat")
+        self.add(4, NOON - 20 * f.DAY)
+        self.db.execute("INSERT INTO notes (at, task, who, feel, question, answer) VALUES (?,?,?,?,?,?)",
+                        (NOON, "owls", "together", "better", "Why owls?", "They hoot."))
+        self.db.execute("INSERT INTO trials (pattern, start, days) VALUES ('brief-first', ?, 14)",
+                        (NOON - 2 * f.DAY,))
+        text = f.diary_text(self.db, 14, NOON + 7200)
+        self.assertIn("AI used on 2 of 14 days. Prompts per tool: "
+                      "claude-code 1, copilot-cli 0, vscode-chat 2.", text)
+        self.assertIn("2 prompts in 1 session, 12:00 to 13:00 (vscode-chat)", text)
+        self.assertIn("- owls (by: together, felt: better)", text)
+        self.assertIn("No AI use collected.\n\n- Started trial `brief-first`", text)
+        self.assertLess(text.index("10 Mar"), text.index("09 Mar"))
+        self.assertNotIn("They hoot.", text)
+
+    def test_diary_without_anything(self):
+        self.assertIn("Nothing here yet.", self.run_command("diary"))
+        self.assertIn("Nothing here yet.", f.DIARY.read_text(encoding="utf-8"))
+        self.assertEqual(f.DIARY.stat().st_mode & 0o777, 0o600)
+
+    def test_git_ignores_the_diary(self):
+        subprocess.run(["git", "check-ignore", "-q", "diary.md"], cwd=ROOT, check=True)
 
     def test_patterns_are_valid(self):
         self.assertTrue(f.load_patterns())

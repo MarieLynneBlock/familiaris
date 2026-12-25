@@ -8,3 +8,6 @@ __pycache__/
 *.db
 *.db-*
 reviews/
+
+# Written here on purpose by `diary`, to read in the editor. Private: never commit it.
+/diary.md
