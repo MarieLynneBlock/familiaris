@@ -1,0 +1,6 @@
+title = "Rough version first"
+why = "When a personal text starts from the agent's draft, you may end up polishing sentences before you know what it should say."
+you = "Write the first rough version yourself, in your own words, before you ask for a draft."
+agent = "For personal writing, don't draft until I've said in my own rough words what it should say. After two misses, stop rewording and question the idea."
+metric = "corrections"
+above = 10
