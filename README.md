@@ -22,7 +22,7 @@ days with the seven before.
 | Capture | `collect` | Reads the logs. `diary`, `chart`, `review` and `verdict` do this for you |
 | Reflect | `note` | Asks a few short questions about what you just did |
 | Look back | `diary` | Shows each day: how much AI you used, with which tools, what it would cost, and your notes |
-| See | `chart` | Opens a page with charts: prompts per day and per hour, and what your agents would cost |
+| See | `chart` | Opens a page that compares your tools: prompts per day and per hour, tokens and cost |
 | Look | `review` | Shows the figures and at most three patterns worth trying |
 | Change | `try brief-first` | Starts a 14-day trial of one pattern |
 | Implement | `apply` | Puts the pattern in your agent's instructions |
@@ -97,7 +97,7 @@ Code and Copilot sessions. Subagents count here, but not in the figures about yo
 - Copilot CLI logs its tokens when a session closes. They count on that day, and a session
   that is still open or that crashed is missing.
 - Copilot Chat in VS Code logs the tokens out for some chats and never all tokens in, so its
-  tokens in show as 0. It has a cost only where VS Code logged the credits.
+  tokens in show as not known. It has a cost only where VS Code logged the credits.
 
 ## Privacy
 

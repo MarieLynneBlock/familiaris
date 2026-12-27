@@ -183,8 +183,8 @@ class Usage(Case):
         self.assertIn("| other | 0 | 1.0M | not known |", review)
         self.assertIn("No price in `prices.toml`: other.", review)
         diary = f.diary_text(self.db, 14, NOON + 7200)
-        self.assertIn("Tokens and cost: 0 tokens in, 2.0M out, estimate $20.00+ (claude-opus-5-6, other)", diary)
-        self.assertIn("- claude-code, tokens from 12:00, 1 prompt: 0 tokens in, 1.0M out, estimate $20.00 (claude-opus-5-6)", diary)
+        self.assertIn("- claude-code: tokens 0 in, 2.0M out, estimate $20.00+ (claude-opus-5-6, other)", diary)
+        self.assertIn("- claude-code, tokens from 12:00, 1 prompt: tokens 0 in, 1.0M out, estimate $20.00 (claude-opus-5-6)", diary)
 
 
 class Readers(Case):
@@ -326,20 +326,22 @@ class Loop(Case):
 
     def test_chart_shows_figures_and_no_notes(self):
         self.assertIn("Nothing here yet.", f.chart_html(self.db, 30, NOON))
-        self.add(1, NOON)
-        self.add(2, NOON - 29 * f.DAY)
-        self.add(3, NOON - 31 * f.DAY)
+        for number, days in enumerate((0, 29, 31), 1):
+            self.add(number, NOON - days * f.DAY, source="claude-code")
         self.db.execute("INSERT INTO notes (at, task, who, feel) VALUES (?, 'owls', 'me', 'same')", (NOON,))
         for number, model in enumerate(("claude-opus-5-6", "other")):
             self.db.execute("INSERT INTO replies VALUES (?, 'claude-code', 's', ?, ?, 0, 0, 0, 0, 0, 1000000, NULL)",
                             (number, NOON, model))
         page = f.chart_html(self.db, 30, NOON + 60)
-        for text in ("<strong>2</strong>", "2 of 30", "$20.00+", "No price in prices.toml: other.", "1 prompt\nTue 10 Mar 2026"):
+        for text in ("<td>2</td><td>2 of 30</td>", "$20.00+", "No price in prices.toml: other.", "1 prompt\nTue 10 Mar 2026"):
             self.assertIn(text, page)
         self.assertNotIn("owls", page)
-        self.assertNotIn('class="column night"', page)
-        self.add(4, NOON - 13 * 3600)
-        self.assertIn('class="column night"', f.chart_html(self.db, 30, NOON + 60))
+        self.assertEqual(page.count('<rect class="night"'), 8)
+        self.assertNotIn("copilot-cli\" x=", page)
+        self.add(4, NOON, source="copilot-cli")
+        page = f.chart_html(self.db, 30, NOON + 60)
+        self.assertIn('class="column copilot-cli"', page)
+        self.assertIn("2 prompts\nTue 10 Mar 2026\n\nClaude Code: 1\nCopilot CLI: 1", page)
         for days in (1, 62, 63, 365, 2000):  # every period has to fit
             self.assertIn("<svg", f.chart_html(self.db, days, NOON + 60))
 

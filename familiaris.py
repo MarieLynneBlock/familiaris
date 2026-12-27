@@ -36,6 +36,7 @@ RECALL_AFTER = 30        # days
 CHART_DAYS = 30
 
 TOKENS = ("input", "cache_read", "cache_5m", "cache_1h", "output")
+TOOLS = {"claude-code": "Claude Code", "copilot-cli": "Copilot CLI", "vscode-chat": "VS Code chat"}
 CREDIT = 0.01  # dollars per GitHub AI credit
 
 METRICS = {  # every one of these is a percentage where lower is better
@@ -430,8 +431,16 @@ def show_cost(replies, prices, per_session=False):
     return f"${sum(known) / share:.2f}{'+' if len(known) < len(costs) else ''}"
 
 
+def show_in(replies):
+    """Tokens in. VS Code does not log them all, so a plus means that its part is missing."""
+    known = [r for r in replies if r["source"] != "vscode-chat"]
+    if not known:
+        return "not known" if replies else "-"
+    return short(tokens_in(known)) + ("+" if len(known) < len(replies) else "")
+
+
 def show_usage(replies, prices):
-    return (f"{short(tokens_in(replies))} tokens in, {short(tokens_out(replies))} out, "
+    return (f"tokens {show_in(replies)} in, {short(tokens_out(replies))} out, "
             f"estimate {show_cost(replies, prices)} ({', '.join(sorted({r['model'] for r in replies}))})")
 
 
@@ -468,7 +477,7 @@ def usage_text(db, days, now):
         return f"| {label} | " + " | ".join(value(p) if p else "-" for p in periods) + " |"
 
     out = ["", "## Tokens and cost", "", "| | Now | Before |", "|---|---|---|",
-           line("Tokens in, cache included", lambda p: short(tokens_in(p))),
+           line("Tokens in, cache included", show_in),
            line("Tokens out", lambda p: short(tokens_out(p))),
            line("Estimated cost", lambda p: show_cost(p, prices)),
            line("Estimated cost per session", lambda p: show_cost(p, prices, per_session=True))]
@@ -476,7 +485,7 @@ def usage_text(db, days, now):
         groups = grouped(periods[0], key)
         if groups:
             out += ["", f"| {title}, now | Tokens in | Tokens out | Estimated cost |", "|---|---|---|---|"]
-            out += [f"| {name} | {short(tokens_in(rows))} | {short(tokens_out(rows))} | {show_cost(rows, prices)} |"
+            out += [f"| {name} | {show_in(rows)} | {short(tokens_out(rows))} | {show_cost(rows, prices)} |"
                     for name, rows in sorted(groups.items(), key=lambda g: tokens_out(g[1]), reverse=True)]
     out += ["", "The cost is what Copilot logged in credits, or else an estimate from API prices checked on "
             f"{prices['checked']:%d %b %Y}. On a subscription this is not what you pay.",
@@ -593,6 +602,9 @@ def diary_text(db, days, now):
     def day(at):
         return datetime.fromtimestamp(at).date()
 
+    def per_tool(rows):
+        return [f"- {name}: {show_usage(group, prices)}" for name, group in sorted(grouped(rows, "source").items())]
+
     for row in db.execute("SELECT * FROM prompts WHERE at >= ? AND at <= ? ORDER BY at", (start, now)):
         prompts[day(row["at"])].append(row)
         tools[row["source"]] = tools.get(row["source"], 0) + 1
@@ -616,7 +628,7 @@ def diary_text(db, days, now):
            + ", ".join(f"{name} {count}" for name, count in tools.items()) + "."]
     if replies:
         total = [r for rows in replies.values() for r in rows]
-        out += ["", f"Tokens and cost: {show_usage(total, prices)}. "
+        out += ["", *per_tool(total), "", "The cost is an estimate. "
                 "On a subscription this is not what you pay."]
     busiest = max(map(len, prompts.values()), default=0)
     for when in sorted(prompts.keys() | replies.keys() | events.keys(), reverse=True):
@@ -635,9 +647,9 @@ def diary_text(db, days, now):
             for reply in replies[when]:
                 sessions[reply["session"]].append(reply)
             out += [""] if rows else []
-            out.append(f"Tokens and cost: {show_usage(replies[when], prices)}")
-            if len(sessions) > 1:
-                out.append("")
+            out += per_tool(replies[when])
+            if len(sessions) > len(grouped(replies[when], "source")):
+                out += ["", "Per session:", ""]
                 for session, used in sessions.items():
                     asked = sum(r["session"] == session for r in rows or [])
                     out.append(f"- {used[0]['source']}, tokens from {datetime.fromtimestamp(used[0]['at']):%H:%M}, "
@@ -669,56 +681,74 @@ def mark(shape, area, tip):
             f'tabindex="0" role="img" aria-label="{text}" data-tip="{text}"/></g>')
 
 
+def stack(parts, scale):
+    """Where each tool's part of a bar starts and how long it is, always in the same order."""
+    start = 0
+    for tool in TOOLS:
+        if parts.get(tool):
+            yield tool, start, parts[tool] * scale
+            start += parts[tool] * scale
+
+
 def columns(items, form, whole=True, axis_form=None, night=()):
-    """Columns as SVG. Items are (label, value, tip); only the highest one gets its value written out.
-    The numbers in `night` get the colour of the night."""
+    """Columns as SVG. Items are (label, {tool: value}, tip); only the highest one gets its value written out.
+    The numbers in `night` get a shaded background."""
     left, right, top, bottom, high = 72, 12, 24, 28, 220
-    values = [value for _, value, _ in items]
+    values = [sum(parts.values()) for _, parts, _ in items]
     axis = ticks(max(values), whole)
     slot, plot = (760 - left - right) / len(items), high - top - bottom
     wide, floor, peak = min(24, slot - 2), high - bottom, values.index(max(values))
     out = [f'<svg viewBox="0 0 760 {high}">']
+    out += [f'<rect class="night" x="{left + slot * n:.1f}" y="{top}" width="{slot:.1f}" height="{plot}"/>' for n in night]
     for tick in axis:
         y = floor - plot * tick / axis[-1]
         out.append(f'<line class="{"grid" if tick else "base"}" x1="{left}" x2="{760 - right}" y1="{y:.1f}" y2="{y:.1f}"/>'
                    f'<text x="{left - 8}" y="{y + 4:.1f}" text-anchor="end">{(axis_form or form)(tick)}</text>')
     every = math.ceil(len(items) / 8)
-    for number, (label, value, tip) in enumerate(items):
-        tall, centre = plot * value / axis[-1], left + slot * (number + 0.5)
-        y = floor - tall
-        shape = (f'<rect class="column{" night" if number in night else ""}" x="{centre - wide / 2:.1f}" y="{y:.1f}" width="{wide:.1f}" height="{tall:.1f}"/>'
-                 if value else "")
+    for number, (label, parts, tip) in enumerate(items):
+        centre = left + slot * (number + 0.5)
+        shape = "".join(
+            f'<rect class="column {tool}" x="{centre - wide / 2:.1f}" y="{floor - start - tall:.1f}" '
+            f'width="{wide:.1f}" height="{tall:.1f}"/>' for tool, start, tall in stack(parts, plot / axis[-1]))
         out.append(mark(shape, (centre - slot / 2, top, slot, plot), tip))
-        if value and number == peak:
-            out.append(f'<text class="value" x="{centre:.1f}" y="{y - 6:.1f}" text-anchor="middle">{form(value)}</text>')
+        if values[number] and number == peak:
+            y = floor - plot * values[number] / axis[-1] - 6
+            out.append(f'<text class="value" x="{centre:.1f}" y="{y:.1f}" text-anchor="middle">{form(values[number])}</text>')
         if number % every == 0:
             out.append(f'<text x="{centre:.1f}" y="{high - 8}" text-anchor="middle">{escape(label)}</text>')
     return "".join(out) + "</svg>"
 
 
 def bars(items, form):
-    """Horizontal bars as SVG, each with its name and value."""
+    """Horizontal bars as SVG, each with its name and value. Items are as in `columns`."""
     left, row, room = 170, 34, 760 - 170 - 80
-    most = max(value for _, value, _ in items) or 1
+    values = [sum(parts.values()) for _, parts, _ in items]
     out = [f'<svg viewBox="0 0 760 {row * len(items)}">']
-    for number, (label, value, tip) in enumerate(items):
-        y, wide = row * number, room * value / most
-        shape = "".join(f'<rect class="{name}" x="{left}" y="{y + 8}" width="{width:.1f}" height="18"/>'
-                        for name, width in (("track", room), ("bar", wide)))
+    for number, (label, parts, tip) in enumerate(items):
+        y = row * number
+        shape = f'<rect class="track" x="{left}" y="{y + 8}" width="{room}" height="18"/>' + "".join(
+            f'<rect class="bar {tool}" x="{left + start:.1f}" y="{y + 8}" width="{wide:.1f}" height="18"/>'
+            for tool, start, wide in stack(parts, room / (max(values) or 1)))
         out.append(f'<text x="{left - 10}" y="{y + 22}" text-anchor="end">{escape(label)}</text>'
                    + mark(shape, (left, y, 760 - left, row), tip)
-                   + f'<text class="value" x="{left + room + 6}" y="{y + 22}">{form(value)}</text>')
+                   + f'<text class="value" x="{left + room + 6}" y="{y + 22}">{form(values[number])}</text>')
     return "".join(out) + "</svg>"
 
 
-def section(whose, title, note, svg, head, rows):
-    """One panel. `whose` is `you` or `familiar`, and sets its colour."""
+def html_table(head, rows):
+    """A table. The first cell of a row can be a tool, which then gets its name and colour."""
     def cells(tag, values):
-        return "<tr>" + "".join(f"<{tag}>{escape(str(v))}</{tag}>" for v in values) + "</tr>"
+        first, *rest = values
+        colour = f' class="key {first}"' if first in TOOLS else ""
+        return (f"<tr><{tag}><span{colour}>{escape(TOOLS.get(first, str(first)))}</span></{tag}>"
+                + "".join(f"<{tag}>{escape(str(v))}</{tag}>" for v in rest) + "</tr>")
 
-    return (f'<section class="{whose}"><h2>{escape(title)}</h2><p>{escape(note)}</p><div class="plot">{svg}</div>'
-            f'<details><summary>Show as a table</summary><div class="table"><table>{cells("th", head)}'
-            + "".join(cells("td", row) for row in rows) + "</table></div></details></section>")
+    return f'<div class="table"><table>{cells("th", head)}{"".join(cells("td", row) for row in rows)}</table></div>'
+
+
+def section(title, note, svg, head, rows):
+    return (f'<section><h2>{escape(title)}</h2><p>{escape(note)}</p><div class="plot">{svg}</div>'
+            f"<details><summary>Show as a table</summary>{html_table(head, rows)}</details></section>")
 
 
 def chart_html(db, days, now):
@@ -732,14 +762,14 @@ def chart_html(db, days, now):
     # One column per day, or per few days when that would not fit. The last one always ends today.
     size = 1 if days <= 62 else 7 if days <= 434 else math.ceil(days / 62)
     count = math.ceil(days / size)
-    asked, used, hours = [0] * count, defaultdict(list), [0] * 24
+    asked, used, hours = defaultdict(list), defaultdict(list), defaultdict(list)
 
     def place(at):
         return count - 1 - (today.date() - datetime.fromtimestamp(at).date()).days // size
 
     for row in prompts:
-        asked[place(row["at"])] += 1
-        hours[datetime.fromtimestamp(row["at"]).hour] += 1
+        asked[place(row["at"])].append(row)
+        hours[datetime.fromtimestamp(row["at"]).hour].append(row)
     for reply in replies:
         used[place(reply["at"])].append(reply)
 
@@ -755,6 +785,21 @@ def chart_html(db, days, now):
     def ranked(rows, key):
         return sorted(grouped(rows, key).items(), key=lambda g: total(g[1]), reverse=True)
 
+    def counts(rows):
+        return {tool: len(group) for tool, group in grouped(rows, "source").items()}
+
+    def costs(rows):
+        return {tool: total(group) for tool, group in grouped(rows, "source").items()}
+
+    def prompts_tip(rows, when):
+        split = counts(rows)
+        return "\n".join([plural(len(rows), "prompt"), when,
+                          *([""] if split else []), *(f"{TOOLS[t]}: {split[t]}" for t in TOOLS if t in split)])
+
+    def cost_tip(rows, when, key):
+        lines = [f"{TOOLS.get(name, name)}: {show_cost(group, prices)}" for name, group in ranked(rows, key)]
+        return [money(total(rows)), when, "", *lines] if rows else [money(0), when]
+
     spans = []
     for number in range(count):
         last = today - timedelta(days=size * (count - 1 - number))
@@ -763,51 +808,47 @@ def chart_html(db, days, now):
 
     out = [f'<h1 class="prompt">familiaris chart --days {days}</h1>'
            f"<p>{date(first.timestamp())} to {date(now)}, updated at {datetime.fromtimestamp(now):%H:%M}. Who is walking <em>whom</em>?</p>"
-           '<p><span class="key you">you</span><span class="key familiar">your agents</span>'
-           '<span class="key night">you, at night</span></p><main>']
+           "<p>" + "".join(f'<span class="key {tool}">{name}</span>' for tool, name in TOOLS.items()) + "</p><main>"]
     end = '</main><p class="prompt cursor"></p>'
     if not (prompts or replies):
         return "".join(out) + "<section><p>Nothing here yet.</p></section>" + end
-    active = len({datetime.fromtimestamp(r["at"]).date() for r in prompts})
-    tiles = [("you", "Prompts", f"{len(prompts):,}"), ("you", "Active days", f"{active} of {days}")]
-    if replies:
-        tiles += [("familiar", "Tokens out", short(tokens_out(replies))),
-                  ("familiar", "Cost, estimate", show_cost(replies, prices))]
-    out.append('<section class="wide"><h2>Totals</h2><div class="tiles">' + "".join(
-        f'<div class="{whose}"><span>{name}</span><strong>{value}</strong></div>' for whose, name, value in tiles) + "</div></section>")
+    def summary(name, asked, used):
+        active = len({datetime.fromtimestamp(r["at"]).date() for r in asked})
+        return (name, f"{len(asked):,}", f"{active} of {days}", show_in(used), short(tokens_out(used)) if used else "-",
+                show_cost(used, prices))
 
-    per = "per day" if size == 1 else f"per {size} days"
+    by_tool = [grouped(rows, "source") for rows in (prompts, replies)]
+    out.append('<section class="wide"><h2>Per tool</h2>' + html_table(
+        ["Tool", "Prompts", "Active days", "Tokens in", "Tokens out", "Cost, estimate"],
+        [*(summary(tool, by_tool[0].get(tool, []), by_tool[1].get(tool, [])) for tool in TOOLS),
+         summary("Total", prompts, replies)]) + "</section>")
+
+    names, per = list(TOOLS.values()), "per day" if size == 1 else f"per {size} days"
     if prompts:
-        out.append(section("you", f"Prompts {per}", "All tools together.", columns(
-            [(label, n, f"{plural(n, 'prompt')}\n{span}") for (label, span), n in zip(spans, asked)], short),
-            ["When", "Prompts"], [(span, n) for (_, span), n in zip(spans, asked)]))
-        out.append(section("you", "Prompts by hour", f"Night is {LATE_FROM}:00 to {LATE_UNTIL:02}:00.", columns(
-            [(f"{h:02}:00", n, f"{plural(n, 'prompt')}\n{h:02}:00 to {h:02}:59") for h, n in enumerate(hours)], short,
+        out.append(section(f"Prompts {per}", "What you asked, per tool.", columns(
+            [(label, counts(asked[n]), prompts_tip(asked[n], span)) for n, (label, span) in enumerate(spans)], short),
+            ["When", *names], [(span, *(counts(asked[n]).get(t, 0) for t in TOOLS)) for n, (_, span) in enumerate(spans)]))
+        out.append(section("Prompts by hour", f"The shaded hours are the night, {LATE_FROM}:00 to {LATE_UNTIL:02}:00.", columns(
+            [(f"{h:02}:00", counts(hours[h]), prompts_tip(hours[h], f"{h:02}:00 to {h:02}:59")) for h in range(24)], short,
             night=[h for h in range(24) if h >= LATE_FROM or h < LATE_UNTIL]),
-            ["Hour", "Prompts"], [(f"{h:02}:00", n) for h, n in enumerate(hours)]))
+            ["Hour", *names], [(f"{h:02}:00", *(counts(hours[h]).get(t, 0) for t in TOOLS)) for h in range(24)]))
     if any(cost(r, prices) for r in replies):
-        items = []
-        for number, (label, span) in enumerate(spans):
-            rows = used[number]
-            lines = [line for key in ("source", "model")
-                     for line in ["", *(f"{name}: {show_cost(group, prices)}" for name, group in ranked(rows, key))]]
-            items.append((label, total(rows), "\n".join([money(total(rows)), span, *(lines if rows else [])])))
-        out.append(section("familiar", f"Estimated cost {per}",
+        out.append(section(f"Estimated cost {per}",
                            "Logged credits, or else API prices. On a subscription this is not what you pay.",
-                           columns(items, money, whole=False, axis_form=round_money), ["When", "Estimated cost", "Tools", "Models"],
-                           [(span, show_cost(used[n], prices), *(", ".join(name for name, _ in ranked(used[n], key)) or "-"
-                                                                    for key in ("source", "model")))
+                           columns([(label, costs(used[n]), "\n".join(
+                               cost_tip(used[n], span, "source") + (cost_tip(used[n], span, "model")[2:])))
+                               for n, (label, span) in enumerate(spans)], money, whole=False, axis_form=round_money),
+                           ["When", *names],
+                           [(span, *(show_cost(grouped(used[n], "source").get(t, []), prices) for t in TOOLS))
                             for n, (_, span) in enumerate(spans)]))
-        rows = ranked(replies, "model")
-        priced = [(name, used) for name, used in rows if any(cost(r, prices) is not None for r in used)]
-        out.append(section("familiar", "Estimated cost per model",
-                           " ".join(cost_gaps(replies, prices)).replace("`", "") or "Subagents included.",
-                           bars([(name, total(used), f"{money(total(used))}\n{name}\n{short(tokens_in(used))} tokens in, "
-                                  f"{short(tokens_out(used))} out\n{', '.join(sorted({r['source'] for r in used}))}")
-                                 for name, used in priced], money),
-                           ["Model", "Tokens in", "Tokens out", "Estimated cost"],
-                           [(name, short(tokens_in(used)), short(tokens_out(used)), show_cost(used, prices))
-                            for name, used in rows]))
+        models = ranked(replies, "model")
+        out.append(section("Estimated cost per model",
+                           " ".join(cost_gaps(replies, prices)).replace("`", "") or "One bar per model, split by tool.",
+                           bars([(name, costs(rows), "\n".join(cost_tip(rows, name, "source")))
+                                 for name, rows in models if any(cost(r, prices) is not None for r in rows)], money),
+                           ["Model", *names],
+                           [(name, *(show_cost(grouped(rows, "source").get(t, []), prices) for t in TOOLS))
+                            for name, rows in models]))
     return "".join(out) + end
 
 
