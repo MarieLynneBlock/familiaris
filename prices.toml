@@ -1,10 +1,14 @@
-# What Claude costs through the API, in US dollars per million tokens.
+# What models cost through the API, in US dollars per million tokens.
 # Familiaris uses this for its cost estimates only. Keep it up to date yourself:
 # https://platform.claude.com/docs/en/about-claude/pricing
+# https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing
+# GitHub charges the same for Claude models. Where Copilot logged the credits it used, those
+# count, and not these prices.
 #
 # A change here also changes the estimates for past days: tokens are stored, costs are not.
 # Writing to the cache costs 1.25 times `input` for 5 minutes and 2 times for an hour.
-# `over_100k` holds the prices for a prompt of more than 100,000 tokens, if they differ.
+# `over_100k` holds the prices for a prompt of more than 100,000 tokens, if they differ. For the
+# other makers, only the price for a normal prompt is here: Copilot CLI logs totals, not prompts.
 
 checked = 2026-12-27
 fast = 2  # fast mode costs this many times the normal price
@@ -33,3 +37,27 @@ claude-sonnet-4-5 = { input = 3, output = 15, cache_read = 0.30 }
 claude-sonnet-4 = { input = 3, output = 15, cache_read = 0.30 }
 claude-haiku-5-5 = { input = 0.10, output = 0.50, cache_read = 0.01, over_100k = { input = 0.50, output = 2.50, cache_read = 0.05 } }
 claude-haiku-4-5 = { input = 1, output = 5, cache_read = 0.10 }
+
+# Other makers, through GitHub Copilot
+"gpt-5.3-codex" = { input = 1.75, output = 14, cache_read = 0.175 }
+"gpt-5.4-nano" = { input = 0.20, output = 1.25, cache_read = 0.02 }
+"gpt-5.6-luna" = { input = 0.20, output = 1.20, cache_read = 0.02 }
+"gpt-5.6-sol" = { input = 4, output = 20, cache_read = 0.40 }
+"gpt-6-astra" = { input = 10, output = 50, cache_read = 1 }
+"gpt-6-luna" = { input = 0.10, output = 0.50, cache_read = 0.01 }
+"gpt-6-sol" = { input = 2, output = 10, cache_read = 0.20 }
+"gpt-6.1-sol" = { input = 2, output = 10, cache_read = 0.10 }
+"gpt-6.1-terra" = { input = 1, output = 5, cache_read = 0.05 }
+"gpt-6.2-astra" = { input = 8, output = 40, cache_read = 0.40 }
+"gpt-6.2-sol" = { input = 2, output = 10, cache_read = 0.10 }
+"gpt-6.3-astra" = { input = 8, output = 40, cache_read = 0.40 }
+"gemini-4-carbon" = { input = 4, output = 20, cache_read = 0.20 }
+"gemini-4-hydrogen" = { input = 1.50, output = 7.50, cache_read = 0.075 }
+"gemini-4-neon" = { input = 3, output = 15, cache_read = 0.15 }
+"gemini-helium" = { input = 1.50, output = 7.50, cache_read = 0.075 }
+"grok-4.5" = { input = 2, output = 6, cache_read = 0.50 }
+"grok-4.7" = { input = 2, output = 6, cache_read = 0.50 }
+"kimi-k3.1-pro" = { input = 2, output = 10, cache_read = 0.20 }
+# Both of these double on 17 May 2027.
+"mai-code-2" = { input = 0.50, output = 2.50, cache_read = 0.025 }
+"mai-code-2-flash" = { input = 0.05, output = 0.25, cache_read = 0.005 }

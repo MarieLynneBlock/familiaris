@@ -64,7 +64,7 @@ def reply(number, model="claude-opus-5-6", at="2026-03-10T10:00:00Z", session="s
 
 class Usage(Case):
     def one(self, **values):
-        return {"model": "claude-opus-5-6", "fast": 0} | dict.fromkeys(f.TOKENS, 0) | values
+        return {"source": "claude-code", "model": "claude-opus-5-6", "fast": 0, "credits": None} | dict.fromkeys(f.TOKENS, 0) | values
 
     def test_a_reply_in_several_parts_counts_once(self):
         path = self.write("c.jsonl", [
@@ -83,7 +83,9 @@ class Usage(Case):
     def test_only_claude_model_names_are_kept(self):
         for name, kept in (("claude-haiku-4-5-20251001", "claude-haiku-4-5"), ("claude-opus-4-20250514", "claude-opus-4"),
                            ("us.anthropic.claude-opus-5-5-v1:0", "claude-opus-5-5"),
-                           ("arn:aws:bedrock:eu-west-1:123:secret-client", "other")):
+                           ("arn:aws:bedrock:eu-west-1:123:secret-client", "other"), ("claude-opus-5.5", "claude-opus-5-5"),
+                           ("copilot/gpt-6.1-terra", "gpt-6.1-terra"), ("gpt-5-secret", "gpt-5"), ("gpt-secret", "other"),
+                           ("mai-code-2-flash-picker", "mai-code-2-flash"), ("copilot/auto", "auto")):
             [row] = f.read_claude_replies(self.write("c.jsonl", [reply(1, model=name, output_tokens=1)]))
             self.assertEqual(row["model"], kept)
 
@@ -116,22 +118,73 @@ class Usage(Case):
         for price in prices["models"].values():
             self.assertTrue({"input", "output", "cache_read"} <= price.keys())
 
+    def shutdown(self, day, credits, **models):
+        return {"type": "session.shutdown", "timestamp": f"2026-03-{day}T10:00:00Z", "data": {
+            "totalNanoAiu": credits, "modelMetrics": {name.replace("_", "-"): {"usage": {
+                "inputTokens": total, "cacheReadTokens": read, "cacheWriteTokens": 0, "outputTokens": out}}
+                for name, (total, read, out) in models.items()}}}
+
+    def test_copilot_cli_counts_a_resumed_session_once(self):
+        path = self.write("s2/events.jsonl", [
+            self.shutdown(10, 3e9, gpt_6_luna=(100, 60, 5)),
+            self.shutdown(11, 5e9, gpt_6_luna=(150, 90, 9)),
+            self.shutdown(11, 5e9, gpt_6_luna=(150, 90, 9)),
+            self.shutdown(12, 1e9, gpt_6_luna=(10, 0, 1)),
+            self.shutdown(12, None, gpt_6_luna=(10, 0, 1)),
+            self.shutdown(13, 9e9, gpt_6_luna=(10, 0, 1), secretclient=(7, 0, 2))])
+        rows = f.read_copilot_usage(path)
+        self.assertEqual([(r["model"], r["input"], r["cache_read"], r["output"], r["credits"]) for r in rows],
+                         [("gpt-6-luna", 40, 60, 5, 3), ("gpt-6-luna", 20, 30, 4, 2), ("gpt-6-luna", 10, 0, 1, 1),
+                          ("other", 7, 0, 2, None)])
+        self.assertEqual(len({r["id"] for r in rows}), 4)
+        self.assertNotIn("secretclient", str(rows))
+        start = {"type": "session.start", "data": {"context": {"cwd": "/tmp/eval"}}}
+        self.assertEqual(f.read_copilot_usage(self.write("s3/events.jsonl", [start, self.shutdown(10, 1, a=(1, 0, 1))])), [])
+
+    def test_vscode_usage_has_a_cost_only_when_logged(self):
+        def request(number, **extra):
+            return {"requestId": number, "timestamp": NOON * 1000, "modelId": "copilot/gpt-6-sol",
+                    "message": {"text": "hoot"}} | extra
+        path = self.write("v.jsonl", [
+            {"kind": 0, "v": {"sessionId": "s3", "requests": [request("a"), request("b", completionTokens=8), request("c")]}},
+            {"kind": 1, "k": ["requests", 0, "completionTokens"], "v": 5},
+            {"kind": 1, "k": ["requests", 0, "promptTokens"], "v": 900},
+            {"kind": 1, "k": ["requests", 0, "copilotCredits"], "v": 2.5}])
+        rows, prices = f.read_vscode_usage(path), f.load_prices()
+        self.assertEqual([(r["output"], r["input"], f.cost(r, prices)) for r in rows], [(5, 0, 0.025), (8, 0, None)])
+        self.assertTrue(f.show_cost(rows, prices).endswith("+"))
+        self.assertEqual(f.cost_gaps(rows, prices), ["Some VS Code chats have no logged cost."])
+
+    def test_an_older_database_gets_the_new_column(self):
+        self.db.execute("DROP TABLE replies")
+        self.db.execute("CREATE TABLE replies (id TEXT PRIMARY KEY, source TEXT, session TEXT, at REAL, model TEXT, "
+                        "fast INTEGER, input INTEGER, cache_read INTEGER, cache_5m INTEGER, cache_1h INTEGER, output INTEGER)")
+        self.db.execute("INSERT INTO replies VALUES ('claude-code:m1', 'claude-code', 's1', 1, 'other', 0, 0, 0, 0, 0, 3)")
+        self.db.commit()
+        self.write(".claude/projects/p/s1.jsonl", [reply(1, output_tokens=9)])
+        self.write(".copilot/session-state/s2/events.jsonl", [self.shutdown(10, 3e9, gpt_6_luna=(100, 60, 5))])
+        with contextlib.closing(f.open_db()) as db:
+            for _ in range(2):
+                f.collect(db)
+            self.assertEqual([tuple(r) for r in db.execute("SELECT source, output, credits FROM replies ORDER BY source")],
+                             [("claude-code", 9, None), ("copilot-cli", 5, 3.0)])
+
     def test_review_and_diary_show_usage(self):
-        self.assertNotIn("tokens and cost", f.review_text(self.db, 7, NOON))
+        self.assertNotIn("Tokens and cost", f.review_text(self.db, 7, NOON))
         for number, session, model in ((1, "a", "claude-opus-5-6"), (2, "b", "other")):
             row = self.one(id=str(number), source="claude-code", session=session, at=NOON + number, model=model,
                            output=1_000_000)
             self.db.execute("INSERT INTO replies VALUES (:id,:source,:session,:at,:model,:fast,"
-                            ":input,:cache_read,:cache_5m,:cache_1h,:output)", row)
+                            ":input,:cache_read,:cache_5m,:cache_1h,:output,:credits)", row)
         self.add(1, NOON, session="a")
         review = f.review_text(self.db, 7, NOON + 100)
         self.assertIn("| Estimated cost | $20.00+ | - |", review)
         self.assertIn("| Estimated cost per session | $20.00+ | - |", review)
-        self.assertIn("| other | 0 | 1.0M | no price |", review)
-        self.assertIn("has no price: other.", review)
+        self.assertIn("| other | 0 | 1.0M | not known |", review)
+        self.assertIn("No price in `prices.toml`: other.", review)
         diary = f.diary_text(self.db, 14, NOON + 7200)
-        self.assertIn("Claude Code: 0 tokens in, 2.0M out, estimate $20.00+ (claude-opus-5-6, other)", diary)
-        self.assertIn("- Session, first reply 12:00, 1 prompt: 0 tokens in, 1.0M out, estimate $20.00 (claude-opus-5-6)", diary)
+        self.assertIn("Tokens and cost: 0 tokens in, 2.0M out, estimate $20.00+ (claude-opus-5-6, other)", diary)
+        self.assertIn("- claude-code, tokens from 12:00, 1 prompt: 0 tokens in, 1.0M out, estimate $20.00 (claude-opus-5-6)", diary)
 
 
 class Readers(Case):
@@ -278,10 +331,10 @@ class Loop(Case):
         self.add(3, NOON - 31 * f.DAY)
         self.db.execute("INSERT INTO notes (at, task, who, feel) VALUES (?, 'owls', 'me', 'same')", (NOON,))
         for number, model in enumerate(("claude-opus-5-6", "other")):
-            self.db.execute("INSERT INTO replies VALUES (?, 'claude-code', 's', ?, ?, 0, 0, 0, 0, 0, 1000000)",
+            self.db.execute("INSERT INTO replies VALUES (?, 'claude-code', 's', ?, ?, 0, 0, 0, 0, 0, 1000000, NULL)",
                             (number, NOON, model))
         page = f.chart_html(self.db, 30, NOON + 60)
-        for text in ("<strong>2</strong>", "2 of 30", "$20.00+", "not in the chart: other.", "1 prompt\nTue 10 Mar 2026"):
+        for text in ("<strong>2</strong>", "2 of 30", "$20.00+", "No price in prices.toml: other.", "1 prompt\nTue 10 Mar 2026"):
             self.assertIn(text, page)
         self.assertNotIn("owls", page)
         self.assertNotIn('class="column night"', page)
