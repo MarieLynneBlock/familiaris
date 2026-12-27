@@ -157,12 +157,3 @@ above = 40
 
 `above` is the percentage from which the review suggests it. The metrics are
 listed at the top of `familiaris.py`.
-
-## Work on it
-
-```bash
-git config core.hooksPath .githooks       # once per clone
-uv run -m unittest discover tests
-```
-
-The hook stops a push when a commit lists Claude or Copilot as a contributor.
