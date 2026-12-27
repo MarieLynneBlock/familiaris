@@ -7,34 +7,33 @@
 <!-- The page `chart` fills in. Everything is inline: it loads nothing from the internet. -->
 <style>
   /* A terminal dashboard, in the colours of the banner. Dark only, like the terminal it imitates.
-     Teal is you, darker at night. Lilac is the familiar, like the paws in the banner. Cream is for lettering. */
+     One colour per tool, the same in every chart: lilac for Claude Code, two teals for Copilot.
+     Cream is for lettering. */
   :root { color-scheme: dark; --page: #031115; --line: #2b5561; --grid: #12303a; --ink: #efe9dc;
-          --soft: #9dbbc0; --petrol: #0d3b47; --you: #7eb0b8; --familiar: #c9b4ff; --night: #46707b;
-          --track: #0f2a33; }
+          --soft: #9dbbc0; --petrol: #0d3b47; --lilac: #c9b4ff; --teal: #4fb3ac; --petrol-blue: #2f7486;
+          --night: #0a222b; --track: #0f2a33; }
   * { box-sizing: border-box; }
   body { margin: 0 auto; padding: 24px; max-width: 1500px;
          background: radial-gradient(1100px 420px at 20% 0, var(--petrol), var(--page)) no-repeat var(--page); color: var(--ink);
          font: 14px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
   h1, h2, p { margin: 0; font-size: 14px; font-weight: 400; }
   p { color: var(--soft); }
-  em { color: var(--familiar); font-weight: 700; }
-  .prompt::before { content: "~ $ "; color: var(--familiar); }
+  em { color: var(--lilac); font-weight: 700; }
+  .prompt::before { content: "~ $ "; color: var(--lilac); }
   .key { margin-right: 24px; }
   .key::before { content: "\25a0  "; color: var(--accent); }
-  .you { --accent: var(--you); } .familiar { --accent: var(--familiar); } .night { --accent: var(--night); }
+  .claude-code { --accent: var(--lilac); } .copilot-cli { --accent: var(--teal); } .vscode-chat { --accent: var(--petrol-blue); }
   .cursor::after { content: "\2588"; animation: blink 1.2s steps(1) infinite; }
   @keyframes blink { 50% { opacity: 0; } }
   @media (prefers-reduced-motion: reduce) { .cursor::after { animation: none; } }
   main { display: grid; gap: 22px 16px; margin: 24px 0 20px; }
-  @media (min-width: 1100px) { main { grid-template-columns: 1fr 1fr; } .wide { grid-column: 1 / -1; } }
+  @media (min-width: 1260px) { main { grid-template-columns: 1fr 1fr; } .wide { grid-column: 1 / -1; } }
   section { position: relative; min-width: 0; border: 1px solid var(--line); padding: 18px 16px 12px; background: var(--page); }
-  section.you, section.familiar { border-top: 2px solid var(--accent); }
+  /* Text, chart and table link sit on the same lines in both columns. */
+  section:not(.wide) { display: grid; grid-row: span 3; grid-template-rows: subgrid; grid-template-columns: minmax(0, 1fr); row-gap: 0; }
   h2 { position: absolute; top: -11px; left: 12px; padding: 0 8px; background: var(--petrol);
-       color: var(--accent, var(--ink)); font-weight: 700; }
-  .tiles { display: flex; flex-wrap: wrap; gap: 4px 40px; }
-  .tiles span { color: var(--soft); }
-  .tiles span::after { content: ": "; }
-  .tiles strong { color: var(--accent); }
+       font-weight: 700; }
+  .wide tr:last-child td { border-top: 1px dashed var(--line); font-weight: 700; }
   .plot { overflow-x: auto; margin-top: 8px; }
   svg { display: block; width: 100%; min-width: 560px; height: auto; }
   svg.shared { position: absolute; width: 0; min-width: 0; height: 0; }
@@ -42,15 +41,17 @@
   svg .value { fill: var(--ink); font-weight: 700; }
   .grid { stroke: var(--grid); } .base { stroke: var(--line); }
   pattern rect { fill: var(--accent, var(--track)); }
-  .you .column { fill: url(#stacked-you); } .familiar .column { fill: url(#stacked-familiar); }
-  .you .column.night { fill: url(#stacked-night); } .bar { fill: url(#lined); } .track { fill: url(#empty); }
+  .column.claude-code { fill: url(#up-claude-code); } .bar.claude-code { fill: url(#along-claude-code); }
+  .column.copilot-cli { fill: url(#up-copilot-cli); } .bar.copilot-cli { fill: url(#along-copilot-cli); }
+  .column.vscode-chat { fill: url(#up-vscode-chat); } .bar.vscode-chat { fill: url(#along-vscode-chat); }
+  .track { fill: url(#empty); } rect.night { fill: var(--night); }
   .hit { fill: transparent; outline: none; }
   g:hover > .hit, g:focus-within > .hit { fill: rgb(239 233 220 / .1); }
   .hit:focus-visible { stroke: var(--ink); }
   details { margin-top: 8px; color: var(--soft); }
   summary { cursor: pointer; list-style: none; }
   summary::-webkit-details-marker { display: none; }
-  summary::before { content: "[+] "; color: var(--accent); }
+  summary::before { content: "[+] "; color: var(--lilac); }
   [open] > summary::before { content: "[-] "; }
   .table { overflow: auto; max-height: 320px; }
   table { border-collapse: collapse; margin-top: 8px; }
@@ -63,10 +64,12 @@
 </head>
 <body>
 <svg class="shared" aria-hidden="true"><!-- blocks for the bars, in step with the axes in familiaris.py -->
-  <pattern id="stacked-you" class="you" width="760" height="6" patternUnits="userSpaceOnUse"><rect y="2" width="760" height="4"/></pattern>
-  <pattern id="stacked-familiar" class="familiar" width="760" height="6" patternUnits="userSpaceOnUse"><rect y="2" width="760" height="4"/></pattern>
-  <pattern id="stacked-night" class="night" width="760" height="6" patternUnits="userSpaceOnUse"><rect y="2" width="760" height="4"/></pattern>
-  <pattern id="lined" class="familiar" width="10" height="400" patternUnits="userSpaceOnUse"><rect width="8" height="400"/></pattern>
+  <pattern id="up-claude-code" class="claude-code" width="760" height="6" patternUnits="userSpaceOnUse"><rect y="2" width="760" height="4"/></pattern>
+  <pattern id="along-claude-code" class="claude-code" width="10" height="400" patternUnits="userSpaceOnUse"><rect width="8" height="400"/></pattern>
+  <pattern id="up-copilot-cli" class="copilot-cli" width="760" height="6" patternUnits="userSpaceOnUse"><rect y="2" width="760" height="4"/></pattern>
+  <pattern id="along-copilot-cli" class="copilot-cli" width="10" height="400" patternUnits="userSpaceOnUse"><rect width="8" height="400"/></pattern>
+  <pattern id="up-vscode-chat" class="vscode-chat" width="760" height="6" patternUnits="userSpaceOnUse"><rect y="2" width="760" height="4"/></pattern>
+  <pattern id="along-vscode-chat" class="vscode-chat" width="10" height="400" patternUnits="userSpaceOnUse"><rect width="8" height="400"/></pattern>
   <pattern id="empty" width="10" height="400" patternUnits="userSpaceOnUse"><rect width="8" height="400"/></pattern>
 </svg>
 <!-- content -->

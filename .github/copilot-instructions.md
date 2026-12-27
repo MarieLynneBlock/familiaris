@@ -9,7 +9,7 @@ The critical rules, for tools that cannot open it:
 - This repository is public. Never put the user's diary, figures or real logs in
   it, or anything derived from them. Do not open `~/.familiaris` or
   `diary.md` unless asked. `diary.md` is private and ignored by git: never commit it.
-- Store counts, times and Claude model names only. Never store or print prompt text, file paths or
+- Store counts, times and well-known model names only. Never store or print prompt text, file paths or
   project names from the logs. Tests use made-up logs.
 - Do not run `apply` or `schedule` with `--write` unless asked.
 - Python standard library only.

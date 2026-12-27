@@ -11,9 +11,11 @@ applyTo: "familiaris.py"
   names the source and the error type only, as `collect` does.
 - A new column in `prompts` holds a count, a time or a yes/no. Existing databases
   keep their old columns: `CREATE TABLE IF NOT EXISTS` does not change them.
-- `replies` holds token counts per Claude Code reply. The model name is the one text
-  taken from a log, and only the part that `MODEL` matches. Store tokens, never a
-  cost: `cost` works that out from `prices.toml` when it is shown.
+- `replies` holds token counts: per reply for Claude Code, per request for VS Code, and per
+  closed session and model for Copilot CLI. The model name is the one text
+  taken from a log, and only the part that `MODEL` matches. Store tokens
+  and the credits that Copilot logged, never an estimate: `cost` makes that from
+  `prices.toml` when it is shown.
 - In `prompts`, count only what a person typed. Leave out subagents, tool results, system
   messages and scripted runs. In `replies`, subagents count and scripted runs do not.
 - Keep prompt ids stable, so that collecting twice adds nothing.
@@ -21,7 +23,7 @@ applyTo: "familiaris.py"
   a log you cannot read; do not guess what a field means. To learn a format,
   use made-up examples or ask the user. Do not open their real logs.
 
-A new source needs a reader, a line in `sources`, a test with a made-up log and
+A new source needs a reader, a line in `sources` or `usage_sources`, a test with a made-up log and
 a row in the README table "What it reads".
 
 A new metric needs an entry in `METRICS` and one with the same key in `figures`.

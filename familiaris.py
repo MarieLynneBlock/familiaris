@@ -1,7 +1,7 @@
 """Familiaris: a personal feedback loop for working with AI.
 
 collect -> note -> review -> try -> verdict -> apply, and a recall check a month later.
-Only counts, times and model names are taken from the AI logs. Prompt text is read in memory and never stored.
+Only counts, times and well-known model names are taken from the AI logs. Prompt text is read in memory and never stored.
 """
 
 import argparse
@@ -36,6 +36,8 @@ RECALL_AFTER = 30        # days
 CHART_DAYS = 30
 
 TOKENS = ("input", "cache_read", "cache_5m", "cache_1h", "output")
+TOOLS = {"claude-code": "Claude Code", "copilot-cli": "Copilot CLI", "vscode-chat": "VS Code chat"}
+CREDIT = 0.01  # dollars per GitHub AI credit
 
 METRICS = {  # every one of these is a percentage where lower is better
     "thin_openers": f"Sessions opened with under {THIN_WORDS} words",
@@ -56,7 +58,10 @@ CORRECTION = re.compile(
     re.IGNORECASE,
 )
 # Only this part of a model name is kept: a custom name can hold an account or a client.
-MODEL = re.compile(r"claude-[a-z]+(?:-\d{1,2})+(?!\d)")
+MODEL = re.compile(
+    r"claude-[a-z]+(?:[-.]\d{1,2})+(?!\d)|gemini-helium|\bauto$"
+    r"|(?:gpt|gemini|grok|kimi|mai-code)-k?\d+(?:\.\d+)*o?(?![\w.])"
+    r"(?:-(?:astra|carbon|codex|flash|hydrogen|luna|max|mini|nano|neon|pro|sol|terra)\b)*")
 TAGGED = re.compile(r"<([a-zA-Z][\w-]*)\b[^>]*>.*?</\1>", re.DOTALL)
 
 
@@ -85,8 +90,11 @@ def open_db() -> sqlite3.Connection:
             verdict TEXT, ended REAL);
         CREATE TABLE IF NOT EXISTS replies (
             id TEXT PRIMARY KEY, source TEXT, session TEXT, at REAL, model TEXT, fast INTEGER,
-            input INTEGER, cache_read INTEGER, cache_5m INTEGER, cache_1h INTEGER, output INTEGER);
+            input INTEGER, cache_read INTEGER, cache_5m INTEGER, cache_1h INTEGER, output INTEGER,
+            credits REAL);
     """)
+    if "credits" not in [column["name"] for column in db.execute("PRAGMA table_info(replies)")]:
+        db.execute("ALTER TABLE replies ADD COLUMN credits REAL")
     return db
 
 
@@ -151,6 +159,16 @@ def read_claude(path):
     return prompts
 
 
+def usage(source, session, number, at, model, **values):
+    """One row of tokens. `credits` is what Copilot logged as the price, if it did."""
+    name = MODEL.search(str(model or "").lower())
+    name = name.group() if name else "other"
+    if name.startswith("claude-"):
+        name = name.replace(".", "-")  # Copilot writes claude-opus-5.5
+    return ({"id": f"{source}:{number}", "source": source, "session": session, "at": at, "model": name,
+             "fast": 0, "credits": None} | dict.fromkeys(TOKENS, 0) | values)
+
+
 def read_claude_replies(path):
     """Tokens per reply, subagents included. A log repeats a reply for each part of it."""
     replies, folder = {}, None
@@ -162,16 +180,14 @@ def read_claude_replies(path):
         if (row.get("type") != "assistant" or str(row.get("entrypoint")).startswith("sdk-")
                 or not message.get("usage") or message.get("model") == "<synthetic>"):
             continue
-        usage, model = message["usage"], MODEL.search(message.get("model") or "")
-        written = usage.get("cache_creation_input_tokens") or 0
-        hour = (usage.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0
-        reply = {"id": f"claude-code:{message['id']}", "source": "claude-code",
-                 "session": row.get("sessionId"), "at": seconds(row["timestamp"]),
-                 "model": model.group() if model else "other", "fast": int(usage.get("speed") == "fast"),
-                 "input": usage.get("input_tokens") or 0,
-                 "cache_read": usage.get("cache_read_input_tokens") or 0,
-                 "cache_5m": max(0, written - hour), "cache_1h": hour,
-                 "output": usage.get("output_tokens") or 0}
+        spent = message["usage"]
+        written = spent.get("cache_creation_input_tokens") or 0
+        hour = (spent.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0
+        reply = usage("claude-code", row.get("sessionId"), message["id"], seconds(row["timestamp"]),
+                      message.get("model"), fast=int(spent.get("speed") == "fast"),
+                      input=spent.get("input_tokens") or 0,
+                      cache_read=spent.get("cache_read_input_tokens") or 0,
+                      cache_5m=max(0, written - hour), cache_1h=hour, output=spent.get("output_tokens") or 0)
         known = replies.setdefault(reply["id"], reply)
         for key in TOKENS:  # the first parts can be written before the count is final
             known[key] = max(known[key], reply[key])
@@ -198,7 +214,40 @@ def read_copilot(path):
     return prompts
 
 
-def read_vscode(path):
+def read_copilot_usage(path):
+    """Copilot CLI logs the tokens per model when a session closes. The totals go on after a
+    resume, so each row holds what was added since the last time."""
+    out, before, session, closed = [], {}, path.parent.name, 0
+    for row in read_jsonl(path):
+        data = row.get("data") or {}
+        if row.get("type") == "session.start" and is_scripted((data.get("context") or {}).get("cwd")):
+            return []
+        if row.get("type") != "session.shutdown" or not data.get("modelMetrics"):
+            continue
+        totals = {}
+        for model, metric in data["modelMetrics"].items():
+            spent, nano = metric.get("usage") or {}, metric.get("totalNanoAiu")
+            if nano is None and len(data["modelMetrics"]) == 1:
+                nano = data.get("totalNanoAiu")
+            read, written = spent.get("cacheReadTokens") or 0, spent.get("cacheWriteTokens") or 0
+            totals[model] = {"input": max(0, (spent.get("inputTokens") or 0) - read - written),
+                             "cache_read": read, "cache_5m": written, "output": spent.get("outputTokens") or 0,
+                             "credits": None if nano is None else nano / 1e9}
+        if any(totals.get(model, {}).get(key, 0) < old[key]
+               for model, old in before.items() for key in ("cache_read", "cache_5m", "output")):
+            before = {}  # lower than before, so this count started again
+        for place, (model, total) in enumerate(totals.items()):
+            old = before.get(model) or dict.fromkeys(total, 0)
+            added = {key: None if None in (value, old[key]) else max(0, value - old[key])
+                     for key, value in total.items()}
+            if any(added.values()):
+                out.append(usage("copilot-cli", session, f"{session}:{closed}:{place}",
+                                 seconds(row["timestamp"]), model, **added))
+        before, closed = totals, closed + 1
+    return out
+
+
+def read_vscode_requests(path):
     """VS Code stores a chat as a start state (0), then sets (1) and pushes (2)."""
     requests, session = [], path.stem
     for row in read_jsonl(path):
@@ -209,9 +258,23 @@ def read_vscode(path):
             if row.get("i") is not None:
                 del requests[row["i"]:]
             requests.extend(value or [])
-        elif (kind == 1 and len(key) == 3 and key[0] == "requests" and key[2] == "modelState"
+        elif (kind == 1 and len(key) == 3 and key[0] == "requests"
               and isinstance(key[1], int) and key[1] < len(requests)):
-            requests[key[1]]["modelState"] = value
+            requests[key[1]][key[2]] = value
+    return session, requests
+
+
+def read_vscode_usage(path):
+    """Only the output is complete: the input that VS Code saves is that of the last call."""
+    session, requests = read_vscode_requests(path)
+    return [usage("vscode-chat", session, r["requestId"], r["timestamp"] / 1000, r.get("modelId"),
+                  output=r.get("completionTokens") or 0, credits=r.get("copilotCredits"))
+            for r in requests
+            if r.get("timestamp") and (r.get("completionTokens") or r.get("copilotCredits") is not None)]
+
+
+def read_vscode(path):
+    session, requests = read_vscode_requests(path)
     prompts = []
     for request in requests:
         if request.get("isSystemInitiated") or not request.get("timestamp"):
@@ -226,10 +289,13 @@ def read_vscode(path):
     return prompts
 
 
+def code_folder():
+    return Path.home() / ("Library/Application Support/Code/User" if sys.platform == "darwin"
+                          else ".config/Code/User")
+
+
 def sources():
-    user = Path.home()
-    code = user / ("Library/Application Support/Code/User" if sys.platform == "darwin"
-                   else ".config/Code/User")
+    user, code = Path.home(), code_folder()
     return [
         ("claude-code", read_claude, (user / ".claude/projects").glob("*/*.jsonl")),
         ("copilot-cli", read_copilot, (user / ".copilot/session-state").glob("*/events.jsonl")),
@@ -238,8 +304,19 @@ def sources():
     ]
 
 
+def usage_sources():
+    user, code = Path.home(), code_folder()
+    return [
+        ("claude-code", read_claude_replies, (user / ".claude/projects").glob("*/*.jsonl")),
+        ("claude-code", read_claude_replies, (user / ".claude/projects").glob("*/*/subagents/**/*.jsonl")),
+        ("copilot-cli", read_copilot_usage, (user / ".copilot/session-state").glob("*/events.jsonl")),
+        ("vscode-chat", read_vscode_usage, code.glob("workspaceStorage/*/chatSessions/*.jsonl")),
+        ("vscode-chat", read_vscode_usage, code.glob("globalStorage/emptyWindowChatSessions/*.jsonl")),
+    ]
+
+
 def collect(db):
-    found, replies, skipped = defaultdict(int), 0, set()
+    found, replies, skipped = defaultdict(int), defaultdict(int), set()
     for source, reader, paths in sources():
         found[source] += 0
         for path in paths:
@@ -255,20 +332,22 @@ def collect(db):
                 "INSERT OR REPLACE INTO prompts VALUES "
                 "(:id, :source, :session, :at, :words, :opener, :correction, :stopped)", prompts)
             found[source] += len(prompts)
-    claude = Path.home() / ".claude/projects"
-    for path in [*claude.glob("*/*.jsonl"), *claude.glob("*/*/subagents/**/*.jsonl")]:
-        try:
-            rows = read_claude_replies(path)
-        except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
-            skipped.add(path)
-            print(f"  skipped the tokens in one claude-code log: {type(error).__name__}", file=sys.stderr)
-            continue
-        # A branched session copies earlier replies. The first session that had them keeps them.
-        db.executemany(
-            "INSERT INTO replies VALUES (:id, :source, :session, :at, :model, :fast, "
-            ":input, :cache_read, :cache_5m, :cache_1h, :output) ON CONFLICT(id) DO UPDATE SET "
-            + ", ".join(f"{key} = max({key}, excluded.{key})" for key in TOKENS), rows)
-        replies += len(rows)
+    for source, reader, paths in usage_sources():
+        for path in paths:
+            try:
+                rows = reader(path)
+            except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
+                skipped.add(path)
+                print(f"  skipped the tokens in one {source} log: {type(error).__name__}", file=sys.stderr)
+                continue
+            # A branched session copies earlier replies. The first session that had them keeps them.
+            db.executemany(
+                "INSERT INTO replies (id, source, session, at, model, fast, input, cache_read, cache_5m, "
+                "cache_1h, output, credits) VALUES (:id, :source, :session, :at, :model, :fast, :input, "
+                ":cache_read, :cache_5m, :cache_1h, :output, :credits) ON CONFLICT(id) DO UPDATE SET "
+                "credits = COALESCE(excluded.credits, credits), "
+                + ", ".join(f"{key} = max({key}, excluded.{key})" for key in TOKENS), rows)
+            replies[source] += len(rows)
     db.commit()
     return found, replies, len(skipped)
 
@@ -312,11 +391,15 @@ def load_prices():
 
 
 def cost(reply, prices):
-    """Dollars at API prices, or None for a model that is not in the price list."""
+    """Dollars: the credits that Copilot logged, else the tokens at API prices, else None."""
+    if reply["credits"] is not None:
+        return reply["credits"] * CREDIT
+    if reply["source"] == "vscode-chat":  # its input tokens are not known
+        return None
     price = prices["models"].get(reply["model"])
     if not price:
         return None
-    if tokens_in([reply]) > 100_000:
+    if reply["source"] == "claude-code" and tokens_in([reply]) > 100_000:  # the others hold totals
         price = price.get("over_100k", price)
     dollars = (price["input"] * (reply["input"] + 1.25 * reply["cache_5m"] + 2 * reply["cache_1h"])
                + price["cache_read"] * reply["cache_read"] + price["output"] * reply["output"]) / 1e6
@@ -339,17 +422,25 @@ def short(number):
 
 
 def show_cost(replies, prices, per_session=False):
-    """The estimate. A plus means that a model without a price is left out."""
+    """The estimate. A plus means that some of the cost is not known."""
     costs = [cost(r, prices) for r in replies]
     known = [c for c in costs if c is not None]
     if not known:
-        return "no price" if costs else "-"
+        return "not known" if costs else "-"
     share = len({r["session"] for r, c in zip(replies, costs) if c is not None}) if per_session else 1
     return f"${sum(known) / share:.2f}{'+' if len(known) < len(costs) else ''}"
 
 
+def show_in(replies):
+    """Tokens in. VS Code does not log them all, so a plus means that its part is missing."""
+    known = [r for r in replies if r["source"] != "vscode-chat"]
+    if not known:
+        return "not known" if replies else "-"
+    return short(tokens_in(known)) + ("+" if len(known) < len(replies) else "")
+
+
 def show_usage(replies, prices):
-    return (f"{short(tokens_in(replies))} tokens in, {short(tokens_out(replies))} out, "
+    return (f"tokens {show_in(replies)} in, {short(tokens_out(replies))} out, "
             f"estimate {show_cost(replies, prices)} ({', '.join(sorted({r['model'] for r in replies}))})")
 
 
@@ -357,8 +448,25 @@ def replies_between(db, start, end):
     return db.execute("SELECT * FROM replies WHERE at >= ? AND at < ? ORDER BY at", (start, end)).fetchall()
 
 
+def grouped(replies, key):
+    groups = defaultdict(list)
+    for reply in replies:
+        groups[reply[key]].append(reply)
+    return groups
+
+
+def cost_gaps(replies, prices):
+    """Why some of the cost is missing, as sentences."""
+    missing = [r for r in replies if cost(r, prices) is None]
+    models = sorted({r["model"] for r in missing if r["source"] != "vscode-chat"})
+    out = [f"No price in `prices.toml`: {', '.join(models)}."] if models else []
+    if any(r["source"] == "vscode-chat" for r in missing):
+        out.append("Some VS Code chats have no logged cost.")
+    return out
+
+
 def usage_text(db, days, now):
-    """The review's part about Claude Code tokens. Empty when there are none."""
+    """The review's part about tokens. Empty when there are none."""
     prices = load_prices()
     periods = [replies_between(db, now - days * DAY, now),
                replies_between(db, now - 2 * days * DAY, now - days * DAY)]
@@ -368,23 +476,20 @@ def usage_text(db, days, now):
     def line(label, value):
         return f"| {label} | " + " | ".join(value(p) if p else "-" for p in periods) + " |"
 
-    out = ["", "## Claude Code tokens and cost", "", "| | Now | Before |", "|---|---|---|",
-           line("Tokens in, cache included", lambda p: short(tokens_in(p))),
+    out = ["", "## Tokens and cost", "", "| | Now | Before |", "|---|---|---|",
+           line("Tokens in, cache included", show_in),
            line("Tokens out", lambda p: short(tokens_out(p))),
            line("Estimated cost", lambda p: show_cost(p, prices)),
            line("Estimated cost per session", lambda p: show_cost(p, prices, per_session=True))]
-    models = defaultdict(list)
-    for reply in periods[0]:
-        models[reply["model"]].append(reply)
-    if models:
-        out += ["", "| Model, now | Tokens in | Tokens out | Estimated cost |", "|---|---|---|---|"]
-        out += [f"| {name} | {short(tokens_in(rows))} | {short(tokens_out(rows))} | {show_cost(rows, prices)} |"
-                for name, rows in sorted(models.items(), key=lambda m: tokens_out(m[1]), reverse=True)]
-    out += ["", f"Estimates use API prices checked on {prices['checked']:%d %b %Y}. "
-            "On a subscription this is not what you pay."]
-    unknown = sorted({r["model"] for p in periods for r in p} - prices["models"].keys())
-    if unknown:
-        out.append(f"Left out of the cost, because `prices.toml` has no price: {', '.join(unknown)}.")
+    for key, title in (("source", "Tool"), ("model", "Model")):
+        groups = grouped(periods[0], key)
+        if groups:
+            out += ["", f"| {title}, now | Tokens in | Tokens out | Estimated cost |", "|---|---|---|---|"]
+            out += [f"| {name} | {show_in(rows)} | {short(tokens_out(rows))} | {show_cost(rows, prices)} |"
+                    for name, rows in sorted(groups.items(), key=lambda g: tokens_out(g[1]), reverse=True)]
+    out += ["", "The cost is what Copilot logged in credits, or else an estimate from API prices checked on "
+            f"{prices['checked']:%d %b %Y}. On a subscription this is not what you pay.",
+            *cost_gaps([r for p in periods for r in p], prices)]
     return out
 
 
@@ -497,6 +602,9 @@ def diary_text(db, days, now):
     def day(at):
         return datetime.fromtimestamp(at).date()
 
+    def per_tool(rows):
+        return [f"- {name}: {show_usage(group, prices)}" for name, group in sorted(grouped(rows, "source").items())]
+
     for row in db.execute("SELECT * FROM prompts WHERE at >= ? AND at <= ? ORDER BY at", (start, now)):
         prompts[day(row["at"])].append(row)
         tools[row["source"]] = tools.get(row["source"], 0) + 1
@@ -520,8 +628,8 @@ def diary_text(db, days, now):
            + ", ".join(f"{name} {count}" for name, count in tools.items()) + "."]
     if replies:
         total = [r for rows in replies.values() for r in rows]
-        out += ["", f"Claude Code: {show_usage(total, prices)}. "
-                "The estimate uses API prices. On a subscription this is not what you pay."]
+        out += ["", *per_tool(total), "", "The cost is an estimate. "
+                "On a subscription this is not what you pay."]
     busiest = max(map(len, prompts.values()), default=0)
     for when in sorted(prompts.keys() | replies.keys() | events.keys(), reverse=True):
         out += ["", f"## {when:%a %d %b %Y}", ""]
@@ -539,12 +647,12 @@ def diary_text(db, days, now):
             for reply in replies[when]:
                 sessions[reply["session"]].append(reply)
             out += [""] if rows else []
-            out.append(f"Claude Code: {show_usage(replies[when], prices)}")
-            if len(sessions) > 1:
-                out.append("")
+            out += per_tool(replies[when])
+            if len(sessions) > len(grouped(replies[when], "source")):
+                out += ["", "Per session:", ""]
                 for session, used in sessions.items():
                     asked = sum(r["session"] == session for r in rows or [])
-                    out.append(f"- Session, first reply {datetime.fromtimestamp(used[0]['at']):%H:%M}, "
+                    out.append(f"- {used[0]['source']}, tokens from {datetime.fromtimestamp(used[0]['at']):%H:%M}, "
                                f"{plural(asked, 'prompt')}: {show_usage(used, prices)}")
         if when in events:
             out.append("")
@@ -573,56 +681,74 @@ def mark(shape, area, tip):
             f'tabindex="0" role="img" aria-label="{text}" data-tip="{text}"/></g>')
 
 
+def stack(parts, scale):
+    """Where each tool's part of a bar starts and how long it is, always in the same order."""
+    start = 0
+    for tool in TOOLS:
+        if parts.get(tool):
+            yield tool, start, parts[tool] * scale
+            start += parts[tool] * scale
+
+
 def columns(items, form, whole=True, axis_form=None, night=()):
-    """Columns as SVG. Items are (label, value, tip); only the highest one gets its value written out.
-    The numbers in `night` get the colour of the night."""
+    """Columns as SVG. Items are (label, {tool: value}, tip); only the highest one gets its value written out.
+    The numbers in `night` get a shaded background."""
     left, right, top, bottom, high = 72, 12, 24, 28, 220
-    values = [value for _, value, _ in items]
+    values = [sum(parts.values()) for _, parts, _ in items]
     axis = ticks(max(values), whole)
     slot, plot = (760 - left - right) / len(items), high - top - bottom
     wide, floor, peak = min(24, slot - 2), high - bottom, values.index(max(values))
     out = [f'<svg viewBox="0 0 760 {high}">']
+    out += [f'<rect class="night" x="{left + slot * n:.1f}" y="{top}" width="{slot:.1f}" height="{plot}"/>' for n in night]
     for tick in axis:
         y = floor - plot * tick / axis[-1]
         out.append(f'<line class="{"grid" if tick else "base"}" x1="{left}" x2="{760 - right}" y1="{y:.1f}" y2="{y:.1f}"/>'
                    f'<text x="{left - 8}" y="{y + 4:.1f}" text-anchor="end">{(axis_form or form)(tick)}</text>')
     every = math.ceil(len(items) / 8)
-    for number, (label, value, tip) in enumerate(items):
-        tall, centre = plot * value / axis[-1], left + slot * (number + 0.5)
-        y = floor - tall
-        shape = (f'<rect class="column{" night" if number in night else ""}" x="{centre - wide / 2:.1f}" y="{y:.1f}" width="{wide:.1f}" height="{tall:.1f}"/>'
-                 if value else "")
+    for number, (label, parts, tip) in enumerate(items):
+        centre = left + slot * (number + 0.5)
+        shape = "".join(
+            f'<rect class="column {tool}" x="{centre - wide / 2:.1f}" y="{floor - start - tall:.1f}" '
+            f'width="{wide:.1f}" height="{tall:.1f}"/>' for tool, start, tall in stack(parts, plot / axis[-1]))
         out.append(mark(shape, (centre - slot / 2, top, slot, plot), tip))
-        if value and number == peak:
-            out.append(f'<text class="value" x="{centre:.1f}" y="{y - 6:.1f}" text-anchor="middle">{form(value)}</text>')
+        if values[number] and number == peak:
+            y = floor - plot * values[number] / axis[-1] - 6
+            out.append(f'<text class="value" x="{centre:.1f}" y="{y:.1f}" text-anchor="middle">{form(values[number])}</text>')
         if number % every == 0:
             out.append(f'<text x="{centre:.1f}" y="{high - 8}" text-anchor="middle">{escape(label)}</text>')
     return "".join(out) + "</svg>"
 
 
 def bars(items, form):
-    """Horizontal bars as SVG, each with its name and value."""
+    """Horizontal bars as SVG, each with its name and value. Items are as in `columns`."""
     left, row, room = 170, 34, 760 - 170 - 80
-    most = max(value for _, value, _ in items) or 1
+    values = [sum(parts.values()) for _, parts, _ in items]
     out = [f'<svg viewBox="0 0 760 {row * len(items)}">']
-    for number, (label, value, tip) in enumerate(items):
-        y, wide = row * number, room * value / most
-        shape = "".join(f'<rect class="{name}" x="{left}" y="{y + 8}" width="{width:.1f}" height="18"/>'
-                        for name, width in (("track", room), ("bar", wide)))
+    for number, (label, parts, tip) in enumerate(items):
+        y = row * number
+        shape = f'<rect class="track" x="{left}" y="{y + 8}" width="{room}" height="18"/>' + "".join(
+            f'<rect class="bar {tool}" x="{left + start:.1f}" y="{y + 8}" width="{wide:.1f}" height="18"/>'
+            for tool, start, wide in stack(parts, room / (max(values) or 1)))
         out.append(f'<text x="{left - 10}" y="{y + 22}" text-anchor="end">{escape(label)}</text>'
                    + mark(shape, (left, y, 760 - left, row), tip)
-                   + f'<text class="value" x="{left + room + 6}" y="{y + 22}">{form(value)}</text>')
+                   + f'<text class="value" x="{left + room + 6}" y="{y + 22}">{form(values[number])}</text>')
     return "".join(out) + "</svg>"
 
 
-def section(whose, title, note, svg, head, rows):
-    """One panel. `whose` is `you` or `familiar`, and sets its colour."""
+def html_table(head, rows):
+    """A table. The first cell of a row can be a tool, which then gets its name and colour."""
     def cells(tag, values):
-        return "<tr>" + "".join(f"<{tag}>{escape(str(v))}</{tag}>" for v in values) + "</tr>"
+        first, *rest = values
+        colour = f' class="key {first}"' if first in TOOLS else ""
+        return (f"<tr><{tag}><span{colour}>{escape(TOOLS.get(first, str(first)))}</span></{tag}>"
+                + "".join(f"<{tag}>{escape(str(v))}</{tag}>" for v in rest) + "</tr>")
 
-    return (f'<section class="{whose}"><h2>{escape(title)}</h2><p>{escape(note)}</p><div class="plot">{svg}</div>'
-            f'<details><summary>Show as a table</summary><div class="table"><table>{cells("th", head)}'
-            + "".join(cells("td", row) for row in rows) + "</table></div></details></section>")
+    return f'<div class="table"><table>{cells("th", head)}{"".join(cells("td", row) for row in rows)}</table></div>'
+
+
+def section(title, note, svg, head, rows):
+    return (f'<section><h2>{escape(title)}</h2><p>{escape(note)}</p><div class="plot">{svg}</div>'
+            f"<details><summary>Show as a table</summary>{html_table(head, rows)}</details></section>")
 
 
 def chart_html(db, days, now):
@@ -636,17 +762,16 @@ def chart_html(db, days, now):
     # One column per day, or per few days when that would not fit. The last one always ends today.
     size = 1 if days <= 62 else 7 if days <= 434 else math.ceil(days / 62)
     count = math.ceil(days / size)
-    asked, used, hours, models = [0] * count, defaultdict(list), [0] * 24, defaultdict(list)
+    asked, used, hours = defaultdict(list), defaultdict(list), defaultdict(list)
 
     def place(at):
         return count - 1 - (today.date() - datetime.fromtimestamp(at).date()).days // size
 
     for row in prompts:
-        asked[place(row["at"])] += 1
-        hours[datetime.fromtimestamp(row["at"]).hour] += 1
+        asked[place(row["at"])].append(row)
+        hours[datetime.fromtimestamp(row["at"]).hour].append(row)
     for reply in replies:
         used[place(reply["at"])].append(reply)
-        models[reply["model"]].append(reply)
 
     def money(value):
         return f"${value:,.2f}"
@@ -657,11 +782,23 @@ def chart_html(db, days, now):
     def total(rows):
         return sum(cost(r, prices) or 0 for r in rows)
 
-    def by_model(rows):
-        groups = defaultdict(list)
-        for row in rows:
-            groups[row["model"]].append(row)
-        return sorted(groups.items(), key=lambda g: total(g[1]), reverse=True)
+    def ranked(rows, key):
+        return sorted(grouped(rows, key).items(), key=lambda g: total(g[1]), reverse=True)
+
+    def counts(rows):
+        return {tool: len(group) for tool, group in grouped(rows, "source").items()}
+
+    def costs(rows):
+        return {tool: total(group) for tool, group in grouped(rows, "source").items()}
+
+    def prompts_tip(rows, when):
+        split = counts(rows)
+        return "\n".join([plural(len(rows), "prompt"), when,
+                          *([""] if split else []), *(f"{TOOLS[t]}: {split[t]}" for t in TOOLS if t in split)])
+
+    def cost_tip(rows, when, key):
+        lines = [f"{TOOLS.get(name, name)}: {show_cost(group, prices)}" for name, group in ranked(rows, key)]
+        return [money(total(rows)), when, "", *lines] if rows else [money(0), when]
 
     spans = []
     for number in range(count):
@@ -671,48 +808,47 @@ def chart_html(db, days, now):
 
     out = [f'<h1 class="prompt">familiaris chart --days {days}</h1>'
            f"<p>{date(first.timestamp())} to {date(now)}, updated at {datetime.fromtimestamp(now):%H:%M}. Who is walking <em>whom</em>?</p>"
-           '<p><span class="key you">you</span><span class="key familiar">Claude Code</span>'
-           '<span class="key night">you, at night</span></p><main>']
+           "<p>" + "".join(f'<span class="key {tool}">{name}</span>' for tool, name in TOOLS.items()) + "</p><main>"]
     end = '</main><p class="prompt cursor"></p>'
     if not (prompts or replies):
         return "".join(out) + "<section><p>Nothing here yet.</p></section>" + end
-    active = len({datetime.fromtimestamp(r["at"]).date() for r in prompts})
-    tiles = [("you", "Prompts", f"{len(prompts):,}"), ("you", "Active days", f"{active} of {days}")]
-    if replies:
-        tiles += [("familiar", "Claude Code tokens out", short(tokens_out(replies))),
-                  ("familiar", "Claude Code cost, estimate", show_cost(replies, prices))]
-    out.append('<section class="wide"><h2>Totals</h2><div class="tiles">' + "".join(
-        f'<div class="{whose}"><span>{name}</span><strong>{value}</strong></div>' for whose, name, value in tiles) + "</div></section>")
+    def summary(name, asked, used):
+        active = len({datetime.fromtimestamp(r["at"]).date() for r in asked})
+        return (name, f"{len(asked):,}", f"{active} of {days}", show_in(used), short(tokens_out(used)) if used else "-",
+                show_cost(used, prices))
 
-    per = "per day" if size == 1 else f"per {size} days"
+    by_tool = [grouped(rows, "source") for rows in (prompts, replies)]
+    out.append('<section class="wide"><h2>Per tool</h2>' + html_table(
+        ["Tool", "Prompts", "Active days", "Tokens in", "Tokens out", "Cost, estimate"],
+        [*(summary(tool, by_tool[0].get(tool, []), by_tool[1].get(tool, [])) for tool in TOOLS),
+         summary("Total", prompts, replies)]) + "</section>")
+
+    names, per = list(TOOLS.values()), "per day" if size == 1 else f"per {size} days"
     if prompts:
-        out.append(section("you", f"Prompts {per}", "All tools together.", columns(
-            [(label, n, f"{plural(n, 'prompt')}\n{span}") for (label, span), n in zip(spans, asked)], short),
-            ["When", "Prompts"], [(span, n) for (_, span), n in zip(spans, asked)]))
-        out.append(section("you", "Prompts by hour", f"Night is {LATE_FROM}:00 to {LATE_UNTIL:02}:00.", columns(
-            [(f"{h:02}:00", n, f"{plural(n, 'prompt')}\n{h:02}:00 to {h:02}:59") for h, n in enumerate(hours)], short,
+        out.append(section(f"Prompts {per}", "What you asked, per tool.", columns(
+            [(label, counts(asked[n]), prompts_tip(asked[n], span)) for n, (label, span) in enumerate(spans)], short),
+            ["When", *names], [(span, *(counts(asked[n]).get(t, 0) for t in TOOLS)) for n, (_, span) in enumerate(spans)]))
+        out.append(section("Prompts by hour", f"The shaded hours are the night, {LATE_FROM}:00 to {LATE_UNTIL:02}:00.", columns(
+            [(f"{h:02}:00", counts(hours[h]), prompts_tip(hours[h], f"{h:02}:00 to {h:02}:59")) for h in range(24)], short,
             night=[h for h in range(24) if h >= LATE_FROM or h < LATE_UNTIL]),
-            ["Hour", "Prompts"], [(f"{h:02}:00", n) for h, n in enumerate(hours)]))
+            ["Hour", *names], [(f"{h:02}:00", *(counts(hours[h]).get(t, 0) for t in TOOLS)) for h in range(24)]))
     if any(cost(r, prices) for r in replies):
-        items = []
-        for number, (label, span) in enumerate(spans):
-            rows = used[number]
-            lines = [f"{name}: {show_cost(group, prices)}" for name, group in by_model(rows)]
-            items.append((label, total(rows), "\n".join([money(total(rows)), span, *lines])))
-        out.append(section("familiar", f"Estimated Claude Code cost {per}",
-                           f"API prices checked on {prices['checked']:%d %b %Y}. On a subscription this is not what you pay.",
-                           columns(items, money, whole=False, axis_form=round_money), ["When", "Estimated cost", "Models"],
-                           [(span, show_cost(used[n], prices), ", ".join(name for name, _ in by_model(used[n])) or "-")
+        out.append(section(f"Estimated cost {per}",
+                           "Logged credits, or else API prices. On a subscription this is not what you pay.",
+                           columns([(label, costs(used[n]), "\n".join(
+                               cost_tip(used[n], span, "source") + (cost_tip(used[n], span, "model")[2:])))
+                               for n, (label, span) in enumerate(spans)], money, whole=False, axis_form=round_money),
+                           ["When", *names],
+                           [(span, *(show_cost(grouped(used[n], "source").get(t, []), prices) for t in TOOLS))
                             for n, (_, span) in enumerate(spans)]))
-        ranked = by_model(replies)
-        unknown = sorted(models.keys() - prices["models"].keys())
-        out.append(section("familiar", "Estimated cost per model",
-                           f"No price, so not in the chart: {', '.join(unknown)}." if unknown else "Subagents included.",
-                           bars([(name, total(rows), f"{money(total(rows))}\n{name}\n{short(tokens_in(rows))} tokens in, "
-                                  f"{short(tokens_out(rows))} out") for name, rows in ranked if name not in unknown], money),
-                           ["Model", "Tokens in", "Tokens out", "Estimated cost"],
-                           [(name, short(tokens_in(rows)), short(tokens_out(rows)), show_cost(rows, prices))
-                            for name, rows in ranked]))
+        models = ranked(replies, "model")
+        out.append(section("Estimated cost per model",
+                           " ".join(cost_gaps(replies, prices)).replace("`", "") or "One bar per model, split by tool.",
+                           bars([(name, costs(rows), "\n".join(cost_tip(rows, name, "source")))
+                                 for name, rows in models if any(cost(r, prices) is not None for r in rows)], money),
+                           ["Model", *names],
+                           [(name, *(show_cost(grouped(rows, "source").get(t, []), prices) for t in TOOLS))
+                            for name, rows in models]))
     return "".join(out) + end
 
 
@@ -757,8 +893,7 @@ def ask(question, choices=None):
 def cmd_collect(db, args, now):
     found, replies, skipped = collect(db)
     for source, count in found.items():
-        print(f"{source}: {count} prompts")
-    print(f"claude-code: {replies} replies with token counts")
+        print(f"{source}: {count} prompts, {replies[source]} records of tokens")
     if skipped:
         print(f"{skipped} logs could not be read. A tool may have changed its format.")
 

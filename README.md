@@ -15,6 +15,23 @@ uv run familiaris.py review
 This reads the AI logs already on your computer and compares the last seven
 days with the seven before.
 
+## The dashboard
+
+```bash
+uv run familiaris.py chart
+```
+
+![The chart page, styled like a terminal. A table compares prompts, active days, tokens and estimated cost for Claude Code, Copilot CLI and VS Code chat. Below it are charts of prompts per day, prompts by hour, cost per day and cost per model.](.github/assets/dashboard.png)
+
+*An example with made-up figures.*
+
+Each tool keeps its own colour in every chart, and the shaded hours are the night.
+Point at a bar for the details, or open the table under a chart. Use `--days 90` to
+look back further.
+
+The page is always the same file, `~/.familiaris/chart.html`, so you can bookmark it.
+It shows the time of its last update; run `chart` to refresh it.
+
 ## The loop
 
 | Step | Command | What happens |
@@ -22,7 +39,7 @@ days with the seven before.
 | Capture | `collect` | Reads the logs. `diary`, `chart`, `review` and `verdict` do this for you |
 | Reflect | `note` | Asks a few short questions about what you just did |
 | Look back | `diary` | Shows each day: how much AI you used, with which tools, what it would cost, and your notes |
-| See | `chart` | Opens a page with charts: prompts per day and per hour, and what Claude Code would cost |
+| See | `chart` | Opens the dashboard, which compares your tools |
 | Look | `review` | Shows the figures and at most three patterns worth trying |
 | Change | `try brief-first` | Starts a 14-day trial of one pattern |
 | Implement | `apply` | Puts the pattern in your agent's instructions |
@@ -44,17 +61,14 @@ After a `verdict drop`, run `apply` again to take the instruction out.
 
 ## Let it run by itself
 
-On macOS, this collects every day at 17:00, refreshes the `chart` page, writes a review
-once a week and sends a notification when something is waiting for you:
+On macOS, this collects every day at 17:00, refreshes the dashboard, writes a
+review once a week and sends a notification when something is waiting for you:
 
 ```bash
 uv run familiaris.py schedule           # shows what it would install
 uv run familiaris.py schedule --write   # installs it
 uv run familiaris.py schedule --remove
 ```
-
-The chart page is always the same file, `~/.familiaris/chart.html`, so you can
-bookmark it. It shows the time of its last update; run `chart` to refresh it at once.
 
 Collect regularly: tools may clean up old logs, and what is gone cannot be
 counted. What was collected stays.
@@ -83,16 +97,21 @@ cannot be read are counted and reported.
 ## Tokens and cost
 
 `diary`, `review` and `chart` show the tokens, models and estimated cost of your Claude
-Code sessions. Subagents count here, but not in the figures about your prompts.
+Code and Copilot sessions. Subagents count here, but not in the figures about your prompts.
 
-- The cost is what the tokens would cost through the API. On a subscription it is
-  not what you pay. Extra charges, such as web searches, are left out.
+- The cost is what Copilot logged in AI credits (one is $0.01). Where it logged none, and
+  for Claude Code, it is what the tokens would cost through the API. On a subscription it
+  is not what you pay. Extra charges, such as web searches, are left out.
 - The prices are in `prices.toml`. Keep them up to date yourself. A new price also
   changes the estimates for past days.
-- A model without a price is left out of the cost. A plus, as in `$1.20+`, shows it.
+- A plus, as in `$1.20+`, means that some of the cost is not known, for example because a
+  model has no price.
 - Most tokens in are usually the same conversation, read again from the cache at a
   low price. Tokens out say more about how much was made.
-- Copilot is not included. [TODO] Check whether its logs hold tokens and models.
+- Copilot CLI logs its tokens when a session closes. They count on that day, and a session
+  that is still open or that crashed is missing.
+- Copilot Chat in VS Code logs the tokens out for some chats and never all tokens in, so its
+  tokens in show as not known. It has a cost only where VS Code logged the credits.
 
 ## Privacy
 
@@ -106,9 +125,9 @@ Set `FAMILIARIS_HOME` to use another folder.
 
 From the logs it keeps, per prompt: the tool, session number, time, number of
 words, and whether it opened a session, looked like a correction or was stopped.
-Per Claude Code reply: the tool, message and session number, time, model, whether
-fast mode was on, and token counts. A model name that is not Claude's is kept as
-`other`.
+Per reply, or per closed session in Copilot CLI: the tool, message and session number,
+time, model, whether fast mode was on, token counts and credits. A model name that is
+not well known is kept as `other`.
 The text is read to work that out and is not stored. Neither are project names or
 paths. Your own notes are stored as you write them.
 
