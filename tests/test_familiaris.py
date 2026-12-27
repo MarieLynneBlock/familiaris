@@ -284,6 +284,9 @@ class Loop(Case):
         for text in ("<strong>2</strong>", "2 of 30", "$20.00+", "not in the chart: other.", "1 prompt\nTue 10 Mar 2026"):
             self.assertIn(text, page)
         self.assertNotIn("owls", page)
+        self.assertNotIn('class="column night"', page)
+        self.add(4, NOON - 13 * 3600)
+        self.assertIn('class="column night"', f.chart_html(self.db, 30, NOON + 60))
         for days in (1, 62, 63, 365, 2000):  # every period has to fit
             self.assertIn("<svg", f.chart_html(self.db, days, NOON + 60))
 

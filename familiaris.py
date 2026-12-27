@@ -573,8 +573,9 @@ def mark(shape, area, tip):
             f'tabindex="0" role="img" aria-label="{text}" data-tip="{text}"/></g>')
 
 
-def columns(items, form, whole=True, axis_form=None):
-    """Columns as SVG. Items are (label, value, tip); only the highest one gets its value written out."""
+def columns(items, form, whole=True, axis_form=None, night=()):
+    """Columns as SVG. Items are (label, value, tip); only the highest one gets its value written out.
+    The numbers in `night` get the colour of the night."""
     left, right, top, bottom, high = 72, 12, 24, 28, 220
     values = [value for _, value, _ in items]
     axis = ticks(max(values), whole)
@@ -589,7 +590,7 @@ def columns(items, form, whole=True, axis_form=None):
     for number, (label, value, tip) in enumerate(items):
         tall, centre = plot * value / axis[-1], left + slot * (number + 0.5)
         y = floor - tall
-        shape = (f'<rect class="column" x="{centre - wide / 2:.1f}" y="{y:.1f}" width="{wide:.1f}" height="{tall:.1f}"/>'
+        shape = (f'<rect class="column{" night" if number in night else ""}" x="{centre - wide / 2:.1f}" y="{y:.1f}" width="{wide:.1f}" height="{tall:.1f}"/>'
                  if value else "")
         out.append(mark(shape, (centre - slot / 2, top, slot, plot), tip))
         if value and number == peak:
@@ -614,11 +615,12 @@ def bars(items, form):
     return "".join(out) + "</svg>"
 
 
-def section(title, note, svg, head, rows):
+def section(whose, title, note, svg, head, rows):
+    """One panel. `whose` is `you` or `familiar`, and sets its colour."""
     def cells(tag, values):
         return "<tr>" + "".join(f"<{tag}>{escape(str(v))}</{tag}>" for v in values) + "</tr>"
 
-    return (f'<section><h2>{escape(title)}</h2><p>{escape(note)}</p><div class="plot">{svg}</div>'
+    return (f'<section class="{whose}"><h2>{escape(title)}</h2><p>{escape(note)}</p><div class="plot">{svg}</div>'
             f'<details><summary>Show as a table</summary><div class="table"><table>{cells("th", head)}'
             + "".join(cells("td", row) for row in rows) + "</table></div></details></section>")
 
@@ -668,25 +670,28 @@ def chart_html(db, days, now):
         spans.append((f"{start:%d %b}", f"{start:%a %d %b %Y}" if size == 1 else f"{start:%d %b} to {last:%d %b %Y}"))
 
     out = [f'<h1 class="prompt">familiaris chart --days {days}</h1>'
-           f"<p>{date(first.timestamp())} to {date(now)}, updated at {datetime.fromtimestamp(now):%H:%M}. Who is walking whom?</p><main>"]
+           f"<p>{date(first.timestamp())} to {date(now)}, updated at {datetime.fromtimestamp(now):%H:%M}. Who is walking <em>whom</em>?</p>"
+           '<p><span class="key you">you</span><span class="key familiar">Claude Code</span>'
+           '<span class="key night">you, at night</span></p><main>']
     end = '</main><p class="prompt cursor"></p>'
     if not (prompts or replies):
         return "".join(out) + "<section><p>Nothing here yet.</p></section>" + end
     active = len({datetime.fromtimestamp(r["at"]).date() for r in prompts})
-    tiles = [("Prompts", f"{len(prompts):,}"), ("Active days", f"{active} of {days}")]
+    tiles = [("you", "Prompts", f"{len(prompts):,}"), ("you", "Active days", f"{active} of {days}")]
     if replies:
-        tiles += [("Claude Code tokens out", short(tokens_out(replies))),
-                  ("Claude Code cost, estimate", show_cost(replies, prices))]
+        tiles += [("familiar", "Claude Code tokens out", short(tokens_out(replies))),
+                  ("familiar", "Claude Code cost, estimate", show_cost(replies, prices))]
     out.append('<section class="wide"><h2>Totals</h2><div class="tiles">' + "".join(
-        f"<div><span>{name}</span><strong>{value}</strong></div>" for name, value in tiles) + "</div></section>")
+        f'<div class="{whose}"><span>{name}</span><strong>{value}</strong></div>' for whose, name, value in tiles) + "</div></section>")
 
     per = "per day" if size == 1 else f"per {size} days"
     if prompts:
-        out.append(section(f"Prompts {per}", "All tools together.", columns(
+        out.append(section("you", f"Prompts {per}", "All tools together.", columns(
             [(label, n, f"{plural(n, 'prompt')}\n{span}") for (label, span), n in zip(spans, asked)], short),
             ["When", "Prompts"], [(span, n) for (_, span), n in zip(spans, asked)]))
-        out.append(section("Prompts by hour", "When in the day you work with AI.", columns(
-            [(f"{h:02}:00", n, f"{plural(n, 'prompt')}\n{h:02}:00 to {h:02}:59") for h, n in enumerate(hours)], short),
+        out.append(section("you", "Prompts by hour", f"Night is {LATE_FROM}:00 to {LATE_UNTIL:02}:00.", columns(
+            [(f"{h:02}:00", n, f"{plural(n, 'prompt')}\n{h:02}:00 to {h:02}:59") for h, n in enumerate(hours)], short,
+            night=[h for h in range(24) if h >= LATE_FROM or h < LATE_UNTIL]),
             ["Hour", "Prompts"], [(f"{h:02}:00", n) for h, n in enumerate(hours)]))
     if any(cost(r, prices) for r in replies):
         items = []
@@ -694,14 +699,14 @@ def chart_html(db, days, now):
             rows = used[number]
             lines = [f"{name}: {show_cost(group, prices)}" for name, group in by_model(rows)]
             items.append((label, total(rows), "\n".join([money(total(rows)), span, *lines])))
-        out.append(section(f"Estimated Claude Code cost {per}",
+        out.append(section("familiar", f"Estimated Claude Code cost {per}",
                            f"API prices checked on {prices['checked']:%d %b %Y}. On a subscription this is not what you pay.",
                            columns(items, money, whole=False, axis_form=round_money), ["When", "Estimated cost", "Models"],
                            [(span, show_cost(used[n], prices), ", ".join(name for name, _ in by_model(used[n])) or "-")
                             for n, (_, span) in enumerate(spans)]))
         ranked = by_model(replies)
         unknown = sorted(models.keys() - prices["models"].keys())
-        out.append(section("Estimated cost per model",
+        out.append(section("familiar", "Estimated cost per model",
                            f"No price, so not in the chart: {', '.join(unknown)}." if unknown else "Subagents included.",
                            bars([(name, total(rows), f"{money(total(rows))}\n{name}\n{short(tokens_in(rows))} tokens in, "
                                   f"{short(tokens_out(rows))} out") for name, rows in ranked if name not in unknown], money),
