@@ -15,6 +15,23 @@ uv run familiaris.py review
 This reads the AI logs already on your computer and compares the last seven
 days with the seven before.
 
+## The dashboard
+
+```bash
+uv run familiaris.py chart
+```
+
+![The chart page, styled like a terminal. A table compares prompts, active days, tokens and estimated cost for Claude Code, Copilot CLI and VS Code chat. Below it are charts of prompts per day, prompts by hour, cost per day and cost per model.](.github/assets/dashboard.png)
+
+*An example with made-up figures.*
+
+Each tool keeps its own colour in every chart, and the shaded hours are the night.
+Point at a bar for the details, or open the table under a chart. Use `--days 90` to
+look back further.
+
+The page is always the same file, `~/.familiaris/chart.html`, so you can bookmark it.
+It shows the time of its last update; run `chart` to refresh it.
+
 ## The loop
 
 | Step | Command | What happens |
@@ -22,7 +39,7 @@ days with the seven before.
 | Capture | `collect` | Reads the logs. `diary`, `chart`, `review` and `verdict` do this for you |
 | Reflect | `note` | Asks a few short questions about what you just did |
 | Look back | `diary` | Shows each day: how much AI you used, with which tools, what it would cost, and your notes |
-| See | `chart` | Opens a page that compares your tools: prompts per day and per hour, tokens and cost |
+| See | `chart` | Opens the dashboard, which compares your tools |
 | Look | `review` | Shows the figures and at most three patterns worth trying |
 | Change | `try brief-first` | Starts a 14-day trial of one pattern |
 | Implement | `apply` | Puts the pattern in your agent's instructions |
@@ -44,17 +61,14 @@ After a `verdict drop`, run `apply` again to take the instruction out.
 
 ## Let it run by itself
 
-On macOS, this collects every day at 17:00, refreshes the `chart` page, writes a review
-once a week and sends a notification when something is waiting for you:
+On macOS, this collects every day at 17:00, refreshes the dashboard, writes a
+review once a week and sends a notification when something is waiting for you:
 
 ```bash
 uv run familiaris.py schedule           # shows what it would install
 uv run familiaris.py schedule --write   # installs it
 uv run familiaris.py schedule --remove
 ```
-
-The chart page is always the same file, `~/.familiaris/chart.html`, so you can
-bookmark it. It shows the time of its last update; run `chart` to refresh it at once.
 
 Collect regularly: tools may clean up old logs, and what is gone cannot be
 counted. What was collected stays.
