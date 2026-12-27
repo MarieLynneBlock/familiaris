@@ -11,8 +11,11 @@ applyTo: "familiaris.py"
   names the source and the error type only, as `collect` does.
 - A new column in `prompts` holds a count, a time or a yes/no. Existing databases
   keep their old columns: `CREATE TABLE IF NOT EXISTS` does not change them.
-- Count only what a person typed. Leave out subagents, tool results, system
-  messages and scripted runs.
+- `replies` holds token counts per Claude Code reply. The model name is the one text
+  taken from a log, and only the part that `MODEL` matches. Store tokens, never a
+  cost: `cost` works that out from `prices.toml` when it is shown.
+- In `prompts`, count only what a person typed. Leave out subagents, tool results, system
+  messages and scripted runs. In `replies`, subagents count and scripted runs do not.
 - Keep prompt ids stable, so that collecting twice adds nothing.
 - The log formats belong to the tools and change without notice. Skip and count
   a log you cannot read; do not guess what a field means. To learn a format,

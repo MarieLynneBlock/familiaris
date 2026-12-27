@@ -56,6 +56,84 @@ def claude(number, content, **extra):
             "timestamp": f"2026-03-10T10:0{number}:00Z", "message": {"content": content}} | extra
 
 
+def reply(number, model="claude-opus-5-6", at="2026-03-10T10:00:00Z", session="s1", **usage):
+    return {"type": "assistant", "uuid": f"a{number}", "sessionId": session, "timestamp": at,
+            "entrypoint": "claude-vscode", "message": {"id": f"m{number}", "model": model, "usage": usage,
+                                                       "content": [{"type": "text", "text": "xyzzy"}]}}
+
+
+class Usage(Case):
+    def one(self, **values):
+        return {"model": "claude-opus-5-6", "fast": 0} | dict.fromkeys(f.TOKENS, 0) | values
+
+    def test_a_reply_in_several_parts_counts_once(self):
+        path = self.write("c.jsonl", [
+            reply(1, input_tokens=5, output_tokens=1),
+            reply(1, input_tokens=5, output_tokens=40, cache_read_input_tokens=7, cache_creation_input_tokens=30,
+                  cache_creation={"ephemeral_5m_input_tokens": 10, "ephemeral_1h_input_tokens": 20}),
+            reply(2, model="<synthetic>", input_tokens=0, output_tokens=0),
+            reply(3, input_tokens=9) | {"entrypoint": "sdk-cli"},
+            claude(4, "build the owl"),
+        ])
+        [row] = f.read_claude_replies(path)
+        self.assertEqual([row[key] for key in f.TOKENS], [5, 7, 10, 20, 40])
+        path = self.write("t.jsonl", [reply(1, output_tokens=1) | {"cwd": "/private/tmp/eval-1"}])
+        self.assertEqual(f.read_claude_replies(path), [])
+
+    def test_only_claude_model_names_are_kept(self):
+        for name, kept in (("claude-haiku-4-5-20251001", "claude-haiku-4-5"), ("claude-opus-4-20250514", "claude-opus-4"),
+                           ("us.anthropic.claude-opus-5-5-v1:0", "claude-opus-5-5"),
+                           ("arn:aws:bedrock:eu-west-1:123:secret-client", "other")):
+            [row] = f.read_claude_replies(self.write("c.jsonl", [reply(1, model=name, output_tokens=1)]))
+            self.assertEqual(row["model"], kept)
+
+    def test_subagents_and_branches_count_once_and_store_no_text(self):
+        folder = ".claude/projects/secret-project/"
+        self.write(folder + "s1.jsonl", [claude(1, "plugh"), reply(1, output_tokens=10)])
+        self.write(folder + "s2.jsonl", [reply(1, output_tokens=10, session="s2")])
+        for name in ("agent-1", "workflows/w1/agent-2"):
+            self.write(f"{folder}s1/subagents/{name}.jsonl",
+                       [claude(2, "side", isSidechain=True), reply(name[-1] + "0", output_tokens=5) | {"isSidechain": True}])
+        for _ in range(2):
+            f.collect(self.db)
+        self.assertEqual(tuple(self.db.execute("SELECT COUNT(*), SUM(output) FROM replies").fetchone()), (3, 20))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM prompts").fetchone()[0], 1)
+        dump = "\n".join(self.db.iterdump())
+        for secret in ("xyzzy", "plugh", "secret-project"):
+            self.assertNotIn(secret, dump)
+
+    def test_cost(self):
+        prices = f.load_prices()
+        million = 1_000_000
+        for values, dollars in (
+                ({"input": million}, 4), ({"output": million}, 20), ({"cache_read": million}, 0.2),
+                ({"cache_5m": million}, 5), ({"cache_1h": million}, 8), ({"output": million, "fast": 1}, 40),
+                ({"model": "claude-haiku-5-5", "input": 100_000}, 0.01),
+                ({"model": "claude-haiku-5-5", "input": 100_001}, 0.0500005)):
+            self.assertAlmostEqual(f.cost(self.one(**values), prices), dollars, msg=values)
+        self.assertIsNone(f.cost(self.one(model="other"), prices))
+        self.assertEqual(f.show_cost([self.one(output=million), self.one(model="other")], prices), "$20.00+")
+        for price in prices["models"].values():
+            self.assertTrue({"input", "output", "cache_read"} <= price.keys())
+
+    def test_review_and_diary_show_usage(self):
+        self.assertNotIn("tokens and cost", f.review_text(self.db, 7, NOON))
+        for number, session, model in ((1, "a", "claude-opus-5-6"), (2, "b", "other")):
+            row = self.one(id=str(number), source="claude-code", session=session, at=NOON + number, model=model,
+                           output=1_000_000)
+            self.db.execute("INSERT INTO replies VALUES (:id,:source,:session,:at,:model,:fast,"
+                            ":input,:cache_read,:cache_5m,:cache_1h,:output)", row)
+        self.add(1, NOON, session="a")
+        review = f.review_text(self.db, 7, NOON + 100)
+        self.assertIn("| Estimated cost | $20.00+ | - |", review)
+        self.assertIn("| Estimated cost per session | $20.00+ | - |", review)
+        self.assertIn("| other | 0 | 1.0M | no price |", review)
+        self.assertIn("has no price: other.", review)
+        diary = f.diary_text(self.db, 14, NOON + 7200)
+        self.assertIn("Claude Code: 0 tokens in, 2.0M out, estimate $20.00+ (claude-opus-5-6, other)", diary)
+        self.assertIn("- Session, first reply 12:00, 1 prompt: 0 tokens in, 1.0M out, estimate $20.00 (claude-opus-5-6)", diary)
+
+
 class Readers(Case):
     def test_claude_keeps_only_human_prompts(self):
         path = self.write("c.jsonl", [
@@ -192,6 +270,46 @@ class Loop(Case):
         self.assertIn("Nothing here yet.", self.run_command("diary"))
         self.assertIn("Nothing here yet.", f.DIARY.read_text(encoding="utf-8"))
         self.assertEqual(f.DIARY.stat().st_mode & 0o777, 0o600)
+
+    def test_chart_shows_figures_and_no_notes(self):
+        self.assertIn("Nothing here yet.", f.chart_html(self.db, 30, NOON))
+        self.add(1, NOON)
+        self.add(2, NOON - 29 * f.DAY)
+        self.add(3, NOON - 31 * f.DAY)
+        self.db.execute("INSERT INTO notes (at, task, who, feel) VALUES (?, 'owls', 'me', 'same')", (NOON,))
+        for number, model in enumerate(("claude-opus-5-6", "other")):
+            self.db.execute("INSERT INTO replies VALUES (?, 'claude-code', 's', ?, ?, 0, 0, 0, 0, 0, 1000000)",
+                            (number, NOON, model))
+        page = f.chart_html(self.db, 30, NOON + 60)
+        for text in ("<strong>2</strong>", "2 of 30", "$20.00+", "not in the chart: other.", "1 prompt\nTue 10 Mar 2026"):
+            self.assertIn(text, page)
+        self.assertNotIn("owls", page)
+        self.assertNotIn('class="column night"', page)
+        self.add(4, NOON - 13 * 3600)
+        self.assertIn('class="column night"', f.chart_html(self.db, 30, NOON + 60))
+        for days in (1, 62, 63, 365, 2000):  # every period has to fit
+            self.assertIn("<svg", f.chart_html(self.db, days, NOON + 60))
+
+    def test_chart_axis(self):
+        self.assertEqual(f.ticks(7, True), [0, 2, 4, 6, 8])
+        self.assertEqual(f.ticks(0, True), [0, 1])
+        self.assertGreaterEqual(f.ticks(0.37, False)[-1], 0.37)
+
+    def test_chart_is_private_and_opens(self):
+        with mock.patch.object(f.webbrowser, "open") as opened:
+            self.run_command("chart", "--no-open")
+            opened.assert_not_called()
+            self.run_command("chart")
+            opened.assert_called_once()
+        path = self.folder / "data/chart.html"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn("http", path.read_text(encoding="utf-8"))
+
+    def test_daily_refreshes_the_chart_without_opening_it(self):
+        with mock.patch.object(f.webbrowser, "open") as opened, mock.patch.object(f.subprocess, "run"):
+            self.run_command("daily")
+        opened.assert_not_called()
+        self.assertIn("updated at", (self.folder / "data/chart.html").read_text(encoding="utf-8"))
 
     def test_git_ignores_the_diary(self):
         subprocess.run(["git", "check-ignore", "-q", "diary.md"], cwd=ROOT, check=True)

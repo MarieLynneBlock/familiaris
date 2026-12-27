@@ -19,9 +19,10 @@ days with the seven before.
 
 | Step | Command | What happens |
 |---|---|---|
-| Capture | `collect` | Reads the logs. `diary`, `review` and `verdict` do this for you |
+| Capture | `collect` | Reads the logs. `diary`, `chart`, `review` and `verdict` do this for you |
 | Reflect | `note` | Asks a few short questions about what you just did |
-| Look back | `diary` | Shows each day: how much AI you used, with which tools, and your notes |
+| Look back | `diary` | Shows each day: how much AI you used, with which tools, what it would cost, and your notes |
+| See | `chart` | Opens a page with charts: prompts per day and per hour, and what Claude Code would cost |
 | Look | `review` | Shows the figures and at most three patterns worth trying |
 | Change | `try brief-first` | Starts a 14-day trial of one pattern |
 | Implement | `apply` | Puts the pattern in your agent's instructions |
@@ -43,14 +44,17 @@ After a `verdict drop`, run `apply` again to take the instruction out.
 
 ## Let it run by itself
 
-On macOS, this collects every day at 17:00, writes a review once a week and
-sends a notification when something is waiting for you:
+On macOS, this collects every day at 17:00, refreshes the `chart` page, writes a review
+once a week and sends a notification when something is waiting for you:
 
 ```bash
 uv run familiaris.py schedule           # shows what it would install
 uv run familiaris.py schedule --write   # installs it
 uv run familiaris.py schedule --remove
 ```
+
+The chart page is always the same file, `~/.familiaris/chart.html`, so you can
+bookmark it. It shows the time of its last update; run `chart` to refresh it at once.
 
 Collect regularly: tools may clean up old logs, and what is gone cannot be
 counted. What was collected stays.
@@ -76,16 +80,35 @@ notes, so it is a hint and not proof.
 These log formats belong to the tools and can change without notice. Logs that
 cannot be read are counted and reported.
 
+## Tokens and cost
+
+`diary`, `review` and `chart` show the tokens, models and estimated cost of your Claude
+Code sessions. Subagents count here, but not in the figures about your prompts.
+
+- The cost is what the tokens would cost through the API. On a subscription it is
+  not what you pay. Extra charges, such as web searches, are left out.
+- The prices are in `prices.toml`. Keep them up to date yourself. A new price also
+  changes the estimates for past days.
+- A model without a price is left out of the cost. A plus, as in `$1.20+`, shows it.
+- Most tokens in are usually the same conversation, read again from the cache at a
+  low price. Tokens out say more about how much was made.
+- Copilot is not included. [TODO] Check whether its logs hold tokens and models.
+
 ## Privacy
 
 Everything stays on your computer, in `~/.familiaris`, outside this repository.
 The one exception is `diary.md`: `diary` writes it in this folder so that you can
 read it in your editor. Git ignores it. Each run replaces it; use `--days 365` to
 look back further.
+`chart` saves its page in `~/.familiaris` too. The page holds figures only, not your
+notes, and loads nothing from the internet.
 Set `FAMILIARIS_HOME` to use another folder.
 
 From the logs it keeps, per prompt: the tool, session number, time, number of
 words, and whether it opened a session, looked like a correction or was stopped.
+Per Claude Code reply: the tool, message and session number, time, model, whether
+fast mode was on, and token counts. A model name that is not Claude's is kept as
+`other`.
 The text is read to work that out and is not stored. Neither are project names or
 paths. Your own notes are stored as you write them.
 

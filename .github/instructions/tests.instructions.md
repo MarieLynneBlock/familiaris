@@ -16,14 +16,15 @@ applyTo: "tests/**/*.py"
 
 ## Trying a command by hand
 
-Every command opens the diary, and `collect`, `diary`, `review`, `verdict` and
-`daily` also read the real logs. Use an empty home folder instead:
+Every command opens the diary, and `collect`, `diary`, `chart`, `review`,
+`verdict` and `daily` also read the real logs. Use an empty home folder instead:
 
 ```bash
 tmp=$(mktemp -d)
 HOME="$tmp" FAMILIARIS_HOME="$tmp/data" .venv/bin/python familiaris.py review
 ```
 
+Add `--no-open` to `chart`, or it opens a browser.
 If `.venv` does not exist, run the tests first; `uv` creates it.
 Do not try out `schedule --write` or `schedule --remove` this way: they change the
 real macOS schedule. Nor `diary`: it replaces the real `diary.md`.

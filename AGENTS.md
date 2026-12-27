@@ -10,7 +10,7 @@ Read [README.md](README.md) first. It describes the loop and the commands.
   commit it or take it out of `.gitignore`.
 - Do not open `~/.familiaris` or `diary.md` unless the user asks. Running a
   command opens the diary too: see the tests file below for a safe way to try one.
-- `collect` stores counts and times only. Never store or print prompt text,
+- `collect` stores counts, times and Claude model names only. Never store or print prompt text,
   file paths, or project names from the logs.
 - `apply`, `schedule`: do not run them with `--write` unless the user asks.
 - No AI tool may appear as author, committer or co-author. After a fresh clone,

@@ -1,12 +1,13 @@
 """Familiaris: a personal feedback loop for working with AI.
 
 collect -> note -> review -> try -> verdict -> apply, and a recall check a month later.
-Only counts and times are taken from the AI logs. Prompt text is read in memory and never stored.
+Only counts, times and model names are taken from the AI logs. Prompt text is read in memory and never stored.
 """
 
 import argparse
 import difflib
 import json
+import math
 import os
 import plistlib
 import re
@@ -14,8 +15,10 @@ import sqlite3
 import subprocess
 import sys
 import tomllib
+import webbrowser
 from collections import defaultdict
 from datetime import datetime, timedelta
+from html import escape
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -30,6 +33,9 @@ LONG_STRETCH = 2 * 3600
 LATE_FROM, LATE_UNTIL = 22, 6
 ENOUGH = 10              # below this many cases, a percentage says nothing
 RECALL_AFTER = 30        # days
+CHART_DAYS = 30
+
+TOKENS = ("input", "cache_read", "cache_5m", "cache_1h", "output")
 
 METRICS = {  # every one of these is a percentage where lower is better
     "thin_openers": f"Sessions opened with under {THIN_WORDS} words",
@@ -49,6 +55,8 @@ CORRECTION = re.compile(
     r"|non\b|ce n'est pas\b|pas ça\b|j'ai (dit|demandé)\b)",
     re.IGNORECASE,
 )
+# Only this part of a model name is kept: a custom name can hold an account or a client.
+MODEL = re.compile(r"claude-[a-z]+(?:-\d{1,2})+(?!\d)")
 TAGGED = re.compile(r"<([a-zA-Z][\w-]*)\b[^>]*>.*?</\1>", re.DOTALL)
 
 
@@ -75,6 +83,9 @@ def open_db() -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS trials (
             id INTEGER PRIMARY KEY, pattern TEXT, start REAL, days INTEGER,
             verdict TEXT, ended REAL);
+        CREATE TABLE IF NOT EXISTS replies (
+            id TEXT PRIMARY KEY, source TEXT, session TEXT, at REAL, model TEXT, fast INTEGER,
+            input INTEGER, cache_read INTEGER, cache_5m INTEGER, cache_1h INTEGER, output INTEGER);
     """)
     return db
 
@@ -140,6 +151,33 @@ def read_claude(path):
     return prompts
 
 
+def read_claude_replies(path):
+    """Tokens per reply, subagents included. A log repeats a reply for each part of it."""
+    replies, folder = {}, None
+    for row in read_jsonl(path):
+        folder = folder or row.get("cwd")
+        if is_scripted(folder):
+            return []
+        message = row.get("message") or {}
+        if (row.get("type") != "assistant" or str(row.get("entrypoint")).startswith("sdk-")
+                or not message.get("usage") or message.get("model") == "<synthetic>"):
+            continue
+        usage, model = message["usage"], MODEL.search(message.get("model") or "")
+        written = usage.get("cache_creation_input_tokens") or 0
+        hour = (usage.get("cache_creation") or {}).get("ephemeral_1h_input_tokens") or 0
+        reply = {"id": f"claude-code:{message['id']}", "source": "claude-code",
+                 "session": row.get("sessionId"), "at": seconds(row["timestamp"]),
+                 "model": model.group() if model else "other", "fast": int(usage.get("speed") == "fast"),
+                 "input": usage.get("input_tokens") or 0,
+                 "cache_read": usage.get("cache_read_input_tokens") or 0,
+                 "cache_5m": max(0, written - hour), "cache_1h": hour,
+                 "output": usage.get("output_tokens") or 0}
+        known = replies.setdefault(reply["id"], reply)
+        for key in TOKENS:  # the first parts can be written before the count is final
+            known[key] = max(known[key], reply[key])
+    return list(replies.values())
+
+
 def read_copilot(path):
     prompts = []
     for row in read_jsonl(path):
@@ -201,14 +239,14 @@ def sources():
 
 
 def collect(db):
-    found, skipped = defaultdict(int), 0
+    found, replies, skipped = defaultdict(int), 0, set()
     for source, reader, paths in sources():
         found[source] += 0
         for path in paths:
             try:
                 prompts = reader(path)
             except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
-                skipped += 1  # never print the content of a log
+                skipped.add(path)  # never print the content of a log
                 print(f"  skipped one {source} log: {type(error).__name__}", file=sys.stderr)
                 continue
             if prompts:
@@ -217,8 +255,22 @@ def collect(db):
                 "INSERT OR REPLACE INTO prompts VALUES "
                 "(:id, :source, :session, :at, :words, :opener, :correction, :stopped)", prompts)
             found[source] += len(prompts)
+    claude = Path.home() / ".claude/projects"
+    for path in [*claude.glob("*/*.jsonl"), *claude.glob("*/*/subagents/**/*.jsonl")]:
+        try:
+            rows = read_claude_replies(path)
+        except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
+            skipped.add(path)
+            print(f"  skipped the tokens in one claude-code log: {type(error).__name__}", file=sys.stderr)
+            continue
+        # A branched session copies earlier replies. The first session that had them keeps them.
+        db.executemany(
+            "INSERT INTO replies VALUES (:id, :source, :session, :at, :model, :fast, "
+            ":input, :cache_read, :cache_5m, :cache_1h, :output) ON CONFLICT(id) DO UPDATE SET "
+            + ", ".join(f"{key} = max({key}, excluded.{key})" for key in TOKENS), rows)
+        replies += len(rows)
     db.commit()
-    return found, skipped
+    return found, replies, len(skipped)
 
 
 # --- Figures ---------------------------------------------------------------
@@ -253,6 +305,87 @@ def figures(db, start, end):
         "late": share(is_late, rows),
         "agent_did_it": share(lambda n: n["who"] == "agent", notes),
     }
+
+
+def load_prices():
+    return tomllib.loads((ROOT / "prices.toml").read_text(encoding="utf-8"))
+
+
+def cost(reply, prices):
+    """Dollars at API prices, or None for a model that is not in the price list."""
+    price = prices["models"].get(reply["model"])
+    if not price:
+        return None
+    if tokens_in([reply]) > 100_000:
+        price = price.get("over_100k", price)
+    dollars = (price["input"] * (reply["input"] + 1.25 * reply["cache_5m"] + 2 * reply["cache_1h"])
+               + price["cache_read"] * reply["cache_read"] + price["output"] * reply["output"]) / 1e6
+    return dollars * (prices["fast"] if reply["fast"] else 1)
+
+
+def tokens_in(replies):
+    return sum(r["input"] + r["cache_read"] + r["cache_5m"] + r["cache_1h"] for r in replies)
+
+
+def tokens_out(replies):
+    return sum(r["output"] for r in replies)
+
+
+def short(number):
+    for size, unit in ((1e9, "B"), (1e6, "M"), (1e3, "k")):
+        if number >= size:
+            return f"{number / size:.1f}{unit}"
+    return str(number)
+
+
+def show_cost(replies, prices, per_session=False):
+    """The estimate. A plus means that a model without a price is left out."""
+    costs = [cost(r, prices) for r in replies]
+    known = [c for c in costs if c is not None]
+    if not known:
+        return "no price" if costs else "-"
+    share = len({r["session"] for r, c in zip(replies, costs) if c is not None}) if per_session else 1
+    return f"${sum(known) / share:.2f}{'+' if len(known) < len(costs) else ''}"
+
+
+def show_usage(replies, prices):
+    return (f"{short(tokens_in(replies))} tokens in, {short(tokens_out(replies))} out, "
+            f"estimate {show_cost(replies, prices)} ({', '.join(sorted({r['model'] for r in replies}))})")
+
+
+def replies_between(db, start, end):
+    return db.execute("SELECT * FROM replies WHERE at >= ? AND at < ? ORDER BY at", (start, end)).fetchall()
+
+
+def usage_text(db, days, now):
+    """The review's part about Claude Code tokens. Empty when there are none."""
+    prices = load_prices()
+    periods = [replies_between(db, now - days * DAY, now),
+               replies_between(db, now - 2 * days * DAY, now - days * DAY)]
+    if not any(periods):
+        return []
+
+    def line(label, value):
+        return f"| {label} | " + " | ".join(value(p) if p else "-" for p in periods) + " |"
+
+    out = ["", "## Claude Code tokens and cost", "", "| | Now | Before |", "|---|---|---|",
+           line("Tokens in, cache included", lambda p: short(tokens_in(p))),
+           line("Tokens out", lambda p: short(tokens_out(p))),
+           line("Estimated cost", lambda p: show_cost(p, prices)),
+           line("Estimated cost per session", lambda p: show_cost(p, prices, per_session=True))]
+    models = defaultdict(list)
+    for reply in periods[0]:
+        models[reply["model"]].append(reply)
+    if models:
+        out += ["", "| Model, now | Tokens in | Tokens out | Estimated cost |", "|---|---|---|---|"]
+        out += [f"| {name} | {short(tokens_in(rows))} | {short(tokens_out(rows))} | {show_cost(rows, prices)} |"
+                for name, rows in sorted(models.items(), key=lambda m: tokens_out(m[1]), reverse=True)]
+    out += ["", f"Estimates use API prices checked on {prices['checked']:%d %b %Y}. "
+            "On a subscription this is not what you pay."]
+    unknown = sorted({r["model"] for p in periods for r in p} - prices["models"].keys())
+    if unknown:
+        out.append(f"Left out of the cost, because `prices.toml` has no price: {', '.join(unknown)}.")
+    return out
 
 
 def show(value):
@@ -304,6 +437,7 @@ def review_text(db, days, now):
            "| | Now | Before |", "|---|---|---|"]
     out += [f"| {name.capitalize()} | {counts[name]} | {earlier_counts[name]} |" for name in counts]
     out += [f"| {label} | {show(current[key])} | {show(earlier[key])} |" for key, label in METRICS.items()]
+    out += usage_text(db, days, now)
 
     out += ["", "## Worth trying", ""]
     kept = {r["pattern"] for r in db.execute("SELECT pattern FROM trials WHERE verdict = 'keep'")}
@@ -357,6 +491,7 @@ def diary_text(db, days, now):
     today = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
     start = (today - timedelta(days=days - 1)).timestamp()
     prompts, events = defaultdict(list), defaultdict(list)
+    replies, prices = defaultdict(list), load_prices()
     tools = dict.fromkeys((name for name, _, _ in sources()), 0)
 
     def day(at):
@@ -365,6 +500,8 @@ def diary_text(db, days, now):
     for row in db.execute("SELECT * FROM prompts WHERE at >= ? AND at <= ? ORDER BY at", (start, now)):
         prompts[day(row["at"])].append(row)
         tools[row["source"]] = tools.get(row["source"], 0) + 1
+    for reply in replies_between(db, start, now):
+        replies[day(reply["at"])].append(reply)
     for note in db.execute("SELECT * FROM notes WHERE at >= ? AND at <= ?", (start, now)):
         events[day(note["at"])].append(
             (note["at"], f"{note['task'] or 'Untitled note'} (by: {note['who']}, felt: {note['feel']})"))
@@ -381,8 +518,12 @@ def diary_text(db, days, now):
     out = [f"# Diary, {date(start)} to {date(now)}", "",
            f"AI used on {len(prompts)} of {plural(days, 'day')}. Prompts per tool: "
            + ", ".join(f"{name} {count}" for name, count in tools.items()) + "."]
+    if replies:
+        total = [r for rows in replies.values() for r in rows]
+        out += ["", f"Claude Code: {show_usage(total, prices)}. "
+                "The estimate uses API prices. On a subscription this is not what you pay."]
     busiest = max(map(len, prompts.values()), default=0)
-    for when in sorted(prompts.keys() | events.keys(), reverse=True):
+    for when in sorted(prompts.keys() | replies.keys() | events.keys(), reverse=True):
         out += ["", f"## {when:%a %d %b %Y}", ""]
         rows = prompts.get(when)
         if rows:
@@ -391,14 +532,188 @@ def diary_text(db, days, now):
             bar = "█" * max(1, round(20 * len(rows) / busiest))
             out += [f"{bar} {plural(len(rows), 'prompt')} in "
                     f"{plural(len({r['session'] for r in rows}), 'session')}, {first} to {last} ({used})"]
-        else:
+        elif when not in replies:
             out.append("No AI use collected.")
+        if when in replies:
+            sessions = defaultdict(list)
+            for reply in replies[when]:
+                sessions[reply["session"]].append(reply)
+            out += [""] if rows else []
+            out.append(f"Claude Code: {show_usage(replies[when], prices)}")
+            if len(sessions) > 1:
+                out.append("")
+                for session, used in sessions.items():
+                    asked = sum(r["session"] == session for r in rows or [])
+                    out.append(f"- Session, first reply {datetime.fromtimestamp(used[0]['at']):%H:%M}, "
+                               f"{plural(asked, 'prompt')}: {show_usage(used, prices)}")
         if when in events:
             out.append("")
             out += [f"- {text}" for _, text in sorted(events[when])]
-    if not (prompts or events):
+    if not (prompts or replies or events):
         out += ["", "Nothing here yet."]
     return "\n".join(out) + "\n"
+
+
+# --- Chart -----------------------------------------------------------------
+
+def ticks(top, whole):
+    """Round axis values from 0 to at least `top`, in about four steps."""
+    rough = max(top, 1 if whole else 0.01) / 4
+    size = 10 ** math.floor(math.log10(rough))
+    step = next(n * size for n in (1, 2, 5, 10) if n * size >= rough * 0.999)
+    step = max(step, 1) if whole else step
+    return [step * n for n in range(math.ceil(max(top, step) / step - 1e-9) + 1)]
+
+
+def mark(shape, area, tip):
+    """A bar with a larger, invisible area for the pointer and the keyboard."""
+    x, y, width, height = area
+    text = escape(tip, quote=True)
+    return (f'<g>{shape}<rect class="hit" x="{x:.1f}" y="{y:.1f}" width="{width:.1f}" height="{height:.1f}" '
+            f'tabindex="0" role="img" aria-label="{text}" data-tip="{text}"/></g>')
+
+
+def columns(items, form, whole=True, axis_form=None, night=()):
+    """Columns as SVG. Items are (label, value, tip); only the highest one gets its value written out.
+    The numbers in `night` get the colour of the night."""
+    left, right, top, bottom, high = 72, 12, 24, 28, 220
+    values = [value for _, value, _ in items]
+    axis = ticks(max(values), whole)
+    slot, plot = (760 - left - right) / len(items), high - top - bottom
+    wide, floor, peak = min(24, slot - 2), high - bottom, values.index(max(values))
+    out = [f'<svg viewBox="0 0 760 {high}">']
+    for tick in axis:
+        y = floor - plot * tick / axis[-1]
+        out.append(f'<line class="{"grid" if tick else "base"}" x1="{left}" x2="{760 - right}" y1="{y:.1f}" y2="{y:.1f}"/>'
+                   f'<text x="{left - 8}" y="{y + 4:.1f}" text-anchor="end">{(axis_form or form)(tick)}</text>')
+    every = math.ceil(len(items) / 8)
+    for number, (label, value, tip) in enumerate(items):
+        tall, centre = plot * value / axis[-1], left + slot * (number + 0.5)
+        y = floor - tall
+        shape = (f'<rect class="column{" night" if number in night else ""}" x="{centre - wide / 2:.1f}" y="{y:.1f}" width="{wide:.1f}" height="{tall:.1f}"/>'
+                 if value else "")
+        out.append(mark(shape, (centre - slot / 2, top, slot, plot), tip))
+        if value and number == peak:
+            out.append(f'<text class="value" x="{centre:.1f}" y="{y - 6:.1f}" text-anchor="middle">{form(value)}</text>')
+        if number % every == 0:
+            out.append(f'<text x="{centre:.1f}" y="{high - 8}" text-anchor="middle">{escape(label)}</text>')
+    return "".join(out) + "</svg>"
+
+
+def bars(items, form):
+    """Horizontal bars as SVG, each with its name and value."""
+    left, row, room = 170, 34, 760 - 170 - 80
+    most = max(value for _, value, _ in items) or 1
+    out = [f'<svg viewBox="0 0 760 {row * len(items)}">']
+    for number, (label, value, tip) in enumerate(items):
+        y, wide = row * number, room * value / most
+        shape = "".join(f'<rect class="{name}" x="{left}" y="{y + 8}" width="{width:.1f}" height="18"/>'
+                        for name, width in (("track", room), ("bar", wide)))
+        out.append(f'<text x="{left - 10}" y="{y + 22}" text-anchor="end">{escape(label)}</text>'
+                   + mark(shape, (left, y, 760 - left, row), tip)
+                   + f'<text class="value" x="{left + room + 6}" y="{y + 22}">{form(value)}</text>')
+    return "".join(out) + "</svg>"
+
+
+def section(whose, title, note, svg, head, rows):
+    """One panel. `whose` is `you` or `familiar`, and sets its colour."""
+    def cells(tag, values):
+        return "<tr>" + "".join(f"<{tag}>{escape(str(v))}</{tag}>" for v in values) + "</tr>"
+
+    return (f'<section class="{whose}"><h2>{escape(title)}</h2><p>{escape(note)}</p><div class="plot">{svg}</div>'
+            f'<details><summary>Show as a table</summary><div class="table"><table>{cells("th", head)}'
+            + "".join(cells("td", row) for row in rows) + "</table></div></details></section>")
+
+
+def chart_html(db, days, now):
+    """The figures as one page. Notes, questions and answers stay out of it."""
+    today = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
+    first = today - timedelta(days=days - 1)
+    prompts = db.execute("SELECT * FROM prompts WHERE at >= ? AND at <= ? ORDER BY at",
+                         (first.timestamp(), now)).fetchall()
+    replies, prices = replies_between(db, first.timestamp(), now), load_prices()
+
+    # One column per day, or per few days when that would not fit. The last one always ends today.
+    size = 1 if days <= 62 else 7 if days <= 434 else math.ceil(days / 62)
+    count = math.ceil(days / size)
+    asked, used, hours, models = [0] * count, defaultdict(list), [0] * 24, defaultdict(list)
+
+    def place(at):
+        return count - 1 - (today.date() - datetime.fromtimestamp(at).date()).days // size
+
+    for row in prompts:
+        asked[place(row["at"])] += 1
+        hours[datetime.fromtimestamp(row["at"]).hour] += 1
+    for reply in replies:
+        used[place(reply["at"])].append(reply)
+        models[reply["model"]].append(reply)
+
+    def money(value):
+        return f"${value:,.2f}"
+
+    def round_money(value):
+        return money(value) if value % 1 else f"${value:,.0f}"
+
+    def total(rows):
+        return sum(cost(r, prices) or 0 for r in rows)
+
+    def by_model(rows):
+        groups = defaultdict(list)
+        for row in rows:
+            groups[row["model"]].append(row)
+        return sorted(groups.items(), key=lambda g: total(g[1]), reverse=True)
+
+    spans = []
+    for number in range(count):
+        last = today - timedelta(days=size * (count - 1 - number))
+        start = max(first, last - timedelta(days=size - 1))
+        spans.append((f"{start:%d %b}", f"{start:%a %d %b %Y}" if size == 1 else f"{start:%d %b} to {last:%d %b %Y}"))
+
+    out = [f'<h1 class="prompt">familiaris chart --days {days}</h1>'
+           f"<p>{date(first.timestamp())} to {date(now)}, updated at {datetime.fromtimestamp(now):%H:%M}. Who is walking <em>whom</em>?</p>"
+           '<p><span class="key you">you</span><span class="key familiar">Claude Code</span>'
+           '<span class="key night">you, at night</span></p><main>']
+    end = '</main><p class="prompt cursor"></p>'
+    if not (prompts or replies):
+        return "".join(out) + "<section><p>Nothing here yet.</p></section>" + end
+    active = len({datetime.fromtimestamp(r["at"]).date() for r in prompts})
+    tiles = [("you", "Prompts", f"{len(prompts):,}"), ("you", "Active days", f"{active} of {days}")]
+    if replies:
+        tiles += [("familiar", "Claude Code tokens out", short(tokens_out(replies))),
+                  ("familiar", "Claude Code cost, estimate", show_cost(replies, prices))]
+    out.append('<section class="wide"><h2>Totals</h2><div class="tiles">' + "".join(
+        f'<div class="{whose}"><span>{name}</span><strong>{value}</strong></div>' for whose, name, value in tiles) + "</div></section>")
+
+    per = "per day" if size == 1 else f"per {size} days"
+    if prompts:
+        out.append(section("you", f"Prompts {per}", "All tools together.", columns(
+            [(label, n, f"{plural(n, 'prompt')}\n{span}") for (label, span), n in zip(spans, asked)], short),
+            ["When", "Prompts"], [(span, n) for (_, span), n in zip(spans, asked)]))
+        out.append(section("you", "Prompts by hour", f"Night is {LATE_FROM}:00 to {LATE_UNTIL:02}:00.", columns(
+            [(f"{h:02}:00", n, f"{plural(n, 'prompt')}\n{h:02}:00 to {h:02}:59") for h, n in enumerate(hours)], short,
+            night=[h for h in range(24) if h >= LATE_FROM or h < LATE_UNTIL]),
+            ["Hour", "Prompts"], [(f"{h:02}:00", n) for h, n in enumerate(hours)]))
+    if any(cost(r, prices) for r in replies):
+        items = []
+        for number, (label, span) in enumerate(spans):
+            rows = used[number]
+            lines = [f"{name}: {show_cost(group, prices)}" for name, group in by_model(rows)]
+            items.append((label, total(rows), "\n".join([money(total(rows)), span, *lines])))
+        out.append(section("familiar", f"Estimated Claude Code cost {per}",
+                           f"API prices checked on {prices['checked']:%d %b %Y}. On a subscription this is not what you pay.",
+                           columns(items, money, whole=False, axis_form=round_money), ["When", "Estimated cost", "Models"],
+                           [(span, show_cost(used[n], prices), ", ".join(name for name, _ in by_model(used[n])) or "-")
+                            for n, (_, span) in enumerate(spans)]))
+        ranked = by_model(replies)
+        unknown = sorted(models.keys() - prices["models"].keys())
+        out.append(section("familiar", "Estimated cost per model",
+                           f"No price, so not in the chart: {', '.join(unknown)}." if unknown else "Subagents included.",
+                           bars([(name, total(rows), f"{money(total(rows))}\n{name}\n{short(tokens_in(rows))} tokens in, "
+                                  f"{short(tokens_out(rows))} out") for name, rows in ranked if name not in unknown], money),
+                           ["Model", "Tokens in", "Tokens out", "Estimated cost"],
+                           [(name, short(tokens_in(rows)), short(tokens_out(rows)), show_cost(rows, prices))
+                            for name, rows in ranked]))
+    return "".join(out) + end
 
 
 # --- Apply -----------------------------------------------------------------
@@ -440,9 +755,10 @@ def ask(question, choices=None):
 
 
 def cmd_collect(db, args, now):
-    found, skipped = collect(db)
+    found, replies, skipped = collect(db)
     for source, count in found.items():
         print(f"{source}: {count} prompts")
+    print(f"claude-code: {replies} replies with token counts")
     if skipped:
         print(f"{skipped} logs could not be read. A tool may have changed its format.")
 
@@ -487,6 +803,23 @@ def cmd_diary(db, args, now):
     DIARY.chmod(0o600)
     DIARY.write_text(text, encoding="utf-8")
     print(f"Saved in {DIARY}")
+
+
+def save_chart(db, days, now):
+    page = (ROOT / "chart.html").read_text(encoding="utf-8")
+    path = home() / "chart.html"
+    path.touch(mode=0o600)
+    path.chmod(0o600)
+    path.write_text(page.replace("<!-- content -->", chart_html(db, days, now)), encoding="utf-8")
+    return path
+
+
+def cmd_chart(db, args, now):
+    collect(db)
+    path = save_chart(db, args.days, now)
+    print(f"Saved in {path}")
+    if not args.no_open:
+        webbrowser.open(path.as_uri())
 
 
 def cmd_patterns(db, args, now):
@@ -547,6 +880,7 @@ def cmd_apply(db, args, now):
 
 def cmd_daily(db, args, now):
     collect(db)
+    save_chart(db, CHART_DAYS, now)
     saved = sorted((home() / "reviews").glob("*.md"))
     waiting = []
     if not saved or now - saved[-1].stat().st_mtime >= 7 * DAY:
@@ -615,6 +949,9 @@ def main(argv=None):
     add("note", cmd_note, "write a short diary note")
     add("review", cmd_review, "show the figures and what is worth trying").add_argument("--days", type=positive, default=7)
     add("diary", cmd_diary, "look back day by day").add_argument("--days", type=positive, default=14)
+    chart = add("chart", cmd_chart, "see the figures as charts in your browser")
+    chart.add_argument("--days", type=positive, default=CHART_DAYS)
+    chart.add_argument("--no-open", action="store_true", help="only save the page")
     add("patterns", cmd_patterns, "list the changes you can try")
     trying = add("try", cmd_try, "start a trial of one pattern")
     trying.add_argument("pattern")
@@ -626,7 +963,7 @@ def main(argv=None):
     applying.add_argument("--to", default="~/.claude/CLAUDE.md")
     applying.add_argument("--write", action="store_true")
     add("recall", cmd_recall, "answer your own questions from a month ago")
-    add("daily", cmd_daily, "collect, and review once a week (for the schedule)")
+    add("daily", cmd_daily, "collect, refresh the chart page, and review once a week (for the schedule)")
     schedule = add("schedule", cmd_schedule, "run `daily` automatically (macOS)")
     schedule.add_argument("--write", action="store_true")
     schedule.add_argument("--remove", action="store_true")
