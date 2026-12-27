@@ -1,4 +1,4 @@
-# ![Familiaris. Who is walking whom?](.github/assets/banner.png)
+# ![Familiaris. Who is walking whom?](.github/assets/banner.svg)
 
 A personal feedback loop for working with AI. It captures how you use your
 agents, points at one habit worth changing, and checks whether the change helped.
