@@ -21,7 +21,7 @@ days with the seven before.
 |---|---|---|
 | Capture | `collect` | Reads the logs. `diary`, `review` and `verdict` do this for you |
 | Reflect | `note` | Asks a few short questions about what you just did |
-| Look back | `diary` | Shows each day: how much AI you used, with which tools, and your notes |
+| Look back | `diary` | Shows each day: how much AI you used, with which tools, what it would cost, and your notes |
 | Look | `review` | Shows the figures and at most three patterns worth trying |
 | Change | `try brief-first` | Starts a 14-day trial of one pattern |
 | Implement | `apply` | Puts the pattern in your agent's instructions |
@@ -76,6 +76,20 @@ notes, so it is a hint and not proof.
 These log formats belong to the tools and can change without notice. Logs that
 cannot be read are counted and reported.
 
+## Tokens and cost
+
+`diary` and `review` show the tokens, models and estimated cost of your Claude
+Code sessions. Subagents count here, but not in the figures about your prompts.
+
+- The cost is what the tokens would cost through the API. On a subscription it is
+  not what you pay. Extra charges, such as web searches, are left out.
+- The prices are in `prices.toml`. Keep them up to date yourself. A new price also
+  changes the estimates for past days.
+- A model without a price is left out of the cost. A plus, as in `$1.20+`, shows it.
+- Most tokens in are usually the same conversation, read again from the cache at a
+  low price. Tokens out say more about how much was made.
+- Copilot is not included. [TODO] Check whether its logs hold tokens and models.
+
 ## Privacy
 
 Everything stays on your computer, in `~/.familiaris`, outside this repository.
@@ -86,6 +100,9 @@ Set `FAMILIARIS_HOME` to use another folder.
 
 From the logs it keeps, per prompt: the tool, session number, time, number of
 words, and whether it opened a session, looked like a correction or was stopped.
+Per Claude Code reply: the tool, message and session number, time, model, whether
+fast mode was on, and token counts. A model name that is not Claude's is kept as
+`other`.
 The text is read to work that out and is not stored. Neither are project names or
 paths. Your own notes are stored as you write them.
 
