@@ -7,6 +7,7 @@ Only counts, times and model names are taken from the AI logs. Prompt text is re
 import argparse
 import difflib
 import json
+import math
 import os
 import plistlib
 import re
@@ -14,8 +15,10 @@ import sqlite3
 import subprocess
 import sys
 import tomllib
+import webbrowser
 from collections import defaultdict
 from datetime import datetime, timedelta
+from html import escape
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -30,6 +33,7 @@ LONG_STRETCH = 2 * 3600
 LATE_FROM, LATE_UNTIL = 22, 6
 ENOUGH = 10              # below this many cases, a percentage says nothing
 RECALL_AFTER = 30        # days
+CHART_DAYS = 30
 
 TOKENS = ("input", "cache_read", "cache_5m", "cache_1h", "output")
 
@@ -550,6 +554,163 @@ def diary_text(db, days, now):
     return "\n".join(out) + "\n"
 
 
+# --- Chart -----------------------------------------------------------------
+
+def ticks(top, whole):
+    """Round axis values from 0 to at least `top`, in about four steps."""
+    rough = max(top, 1 if whole else 0.01) / 4
+    size = 10 ** math.floor(math.log10(rough))
+    step = next(n * size for n in (1, 2, 5, 10) if n * size >= rough * 0.999)
+    step = max(step, 1) if whole else step
+    return [step * n for n in range(math.ceil(max(top, step) / step - 1e-9) + 1)]
+
+
+def mark(shape, area, tip):
+    """A bar with a larger, invisible area for the pointer and the keyboard."""
+    x, y, width, height = area
+    text = escape(tip, quote=True)
+    return (f'<g>{shape}<rect class="hit" x="{x:.1f}" y="{y:.1f}" width="{width:.1f}" height="{height:.1f}" '
+            f'tabindex="0" role="img" aria-label="{text}" data-tip="{text}"/></g>')
+
+
+def columns(items, form, whole=True, axis_form=None):
+    """Columns as SVG. Items are (label, value, tip); only the highest one gets its value written out."""
+    left, right, top, bottom, high = 72, 12, 24, 28, 220
+    values = [value for _, value, _ in items]
+    axis = ticks(max(values), whole)
+    slot, plot = (760 - left - right) / len(items), high - top - bottom
+    wide, floor, peak = min(24, slot - 2), high - bottom, values.index(max(values))
+    out = [f'<svg viewBox="0 0 760 {high}">']
+    for tick in axis:
+        y = floor - plot * tick / axis[-1]
+        out.append(f'<line class="{"grid" if tick else "base"}" x1="{left}" x2="{760 - right}" y1="{y:.1f}" y2="{y:.1f}"/>'
+                   f'<text x="{left - 8}" y="{y + 4:.1f}" text-anchor="end">{(axis_form or form)(tick)}</text>')
+    every = math.ceil(len(items) / 8)
+    for number, (label, value, tip) in enumerate(items):
+        tall, centre = plot * value / axis[-1], left + slot * (number + 0.5)
+        y = floor - tall
+        shape = (f'<rect class="column" x="{centre - wide / 2:.1f}" y="{y:.1f}" width="{wide:.1f}" height="{tall:.1f}"/>'
+                 if value else "")
+        out.append(mark(shape, (centre - slot / 2, top, slot, plot), tip))
+        if value and number == peak:
+            out.append(f'<text class="value" x="{centre:.1f}" y="{y - 6:.1f}" text-anchor="middle">{form(value)}</text>')
+        if number % every == 0:
+            out.append(f'<text x="{centre:.1f}" y="{high - 8}" text-anchor="middle">{escape(label)}</text>')
+    return "".join(out) + "</svg>"
+
+
+def bars(items, form):
+    """Horizontal bars as SVG, each with its name and value."""
+    left, row, room = 170, 34, 760 - 170 - 80
+    most = max(value for _, value, _ in items) or 1
+    out = [f'<svg viewBox="0 0 760 {row * len(items)}">']
+    for number, (label, value, tip) in enumerate(items):
+        y, wide = row * number, room * value / most
+        shape = "".join(f'<rect class="{name}" x="{left}" y="{y + 8}" width="{width:.1f}" height="18"/>'
+                        for name, width in (("track", room), ("bar", wide)))
+        out.append(f'<text x="{left - 10}" y="{y + 22}" text-anchor="end">{escape(label)}</text>'
+                   + mark(shape, (left, y, 760 - left, row), tip)
+                   + f'<text class="value" x="{left + room + 6}" y="{y + 22}">{form(value)}</text>')
+    return "".join(out) + "</svg>"
+
+
+def section(title, note, svg, head, rows):
+    def cells(tag, values):
+        return "<tr>" + "".join(f"<{tag}>{escape(str(v))}</{tag}>" for v in values) + "</tr>"
+
+    return (f'<section><h2>{escape(title)}</h2><p>{escape(note)}</p><div class="plot">{svg}</div>'
+            f'<details><summary>Show as a table</summary><div class="table"><table>{cells("th", head)}'
+            + "".join(cells("td", row) for row in rows) + "</table></div></details></section>")
+
+
+def chart_html(db, days, now):
+    """The figures as one page. Notes, questions and answers stay out of it."""
+    today = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
+    first = today - timedelta(days=days - 1)
+    prompts = db.execute("SELECT * FROM prompts WHERE at >= ? AND at <= ? ORDER BY at",
+                         (first.timestamp(), now)).fetchall()
+    replies, prices = replies_between(db, first.timestamp(), now), load_prices()
+
+    # One column per day, or per few days when that would not fit. The last one always ends today.
+    size = 1 if days <= 62 else 7 if days <= 434 else math.ceil(days / 62)
+    count = math.ceil(days / size)
+    asked, used, hours, models = [0] * count, defaultdict(list), [0] * 24, defaultdict(list)
+
+    def place(at):
+        return count - 1 - (today.date() - datetime.fromtimestamp(at).date()).days // size
+
+    for row in prompts:
+        asked[place(row["at"])] += 1
+        hours[datetime.fromtimestamp(row["at"]).hour] += 1
+    for reply in replies:
+        used[place(reply["at"])].append(reply)
+        models[reply["model"]].append(reply)
+
+    def money(value):
+        return f"${value:,.2f}"
+
+    def round_money(value):
+        return money(value) if value % 1 else f"${value:,.0f}"
+
+    def total(rows):
+        return sum(cost(r, prices) or 0 for r in rows)
+
+    def by_model(rows):
+        groups = defaultdict(list)
+        for row in rows:
+            groups[row["model"]].append(row)
+        return sorted(groups.items(), key=lambda g: total(g[1]), reverse=True)
+
+    spans = []
+    for number in range(count):
+        last = today - timedelta(days=size * (count - 1 - number))
+        start = max(first, last - timedelta(days=size - 1))
+        spans.append((f"{start:%d %b}", f"{start:%a %d %b %Y}" if size == 1 else f"{start:%d %b} to {last:%d %b %Y}"))
+
+    out = [f'<h1 class="prompt">familiaris chart --days {days}</h1>'
+           f"<p>{date(first.timestamp())} to {date(now)}, updated at {datetime.fromtimestamp(now):%H:%M}. Who is walking whom?</p><main>"]
+    end = '</main><p class="prompt cursor"></p>'
+    if not (prompts or replies):
+        return "".join(out) + "<section><p>Nothing here yet.</p></section>" + end
+    active = len({datetime.fromtimestamp(r["at"]).date() for r in prompts})
+    tiles = [("Prompts", f"{len(prompts):,}"), ("Active days", f"{active} of {days}")]
+    if replies:
+        tiles += [("Claude Code tokens out", short(tokens_out(replies))),
+                  ("Claude Code cost, estimate", show_cost(replies, prices))]
+    out.append('<section class="wide"><h2>Totals</h2><div class="tiles">' + "".join(
+        f"<div><span>{name}</span><strong>{value}</strong></div>" for name, value in tiles) + "</div></section>")
+
+    per = "per day" if size == 1 else f"per {size} days"
+    if prompts:
+        out.append(section(f"Prompts {per}", "All tools together.", columns(
+            [(label, n, f"{plural(n, 'prompt')}\n{span}") for (label, span), n in zip(spans, asked)], short),
+            ["When", "Prompts"], [(span, n) for (_, span), n in zip(spans, asked)]))
+        out.append(section("Prompts by hour", "When in the day you work with AI.", columns(
+            [(f"{h:02}:00", n, f"{plural(n, 'prompt')}\n{h:02}:00 to {h:02}:59") for h, n in enumerate(hours)], short),
+            ["Hour", "Prompts"], [(f"{h:02}:00", n) for h, n in enumerate(hours)]))
+    if any(cost(r, prices) for r in replies):
+        items = []
+        for number, (label, span) in enumerate(spans):
+            rows = used[number]
+            lines = [f"{name}: {show_cost(group, prices)}" for name, group in by_model(rows)]
+            items.append((label, total(rows), "\n".join([money(total(rows)), span, *lines])))
+        out.append(section(f"Estimated Claude Code cost {per}",
+                           f"API prices checked on {prices['checked']:%d %b %Y}. On a subscription this is not what you pay.",
+                           columns(items, money, whole=False, axis_form=round_money), ["When", "Estimated cost", "Models"],
+                           [(span, show_cost(used[n], prices), ", ".join(name for name, _ in by_model(used[n])) or "-")
+                            for n, (_, span) in enumerate(spans)]))
+        ranked = by_model(replies)
+        unknown = sorted(models.keys() - prices["models"].keys())
+        out.append(section("Estimated cost per model",
+                           f"No price, so not in the chart: {', '.join(unknown)}." if unknown else "Subagents included.",
+                           bars([(name, total(rows), f"{money(total(rows))}\n{name}\n{short(tokens_in(rows))} tokens in, "
+                                  f"{short(tokens_out(rows))} out") for name, rows in ranked if name not in unknown], money),
+                           ["Model", "Tokens in", "Tokens out", "Estimated cost"],
+                           [(name, short(tokens_in(rows)), short(tokens_out(rows)), show_cost(rows, prices))
+                            for name, rows in ranked]))
+    return "".join(out) + end
+
+
 # --- Apply -----------------------------------------------------------------
 
 BEGIN, END = "<!-- familiaris:begin -->", "<!-- familiaris:end -->"
@@ -639,6 +800,23 @@ def cmd_diary(db, args, now):
     print(f"Saved in {DIARY}")
 
 
+def save_chart(db, days, now):
+    page = (ROOT / "chart.html").read_text(encoding="utf-8")
+    path = home() / "chart.html"
+    path.touch(mode=0o600)
+    path.chmod(0o600)
+    path.write_text(page.replace("<!-- content -->", chart_html(db, days, now)), encoding="utf-8")
+    return path
+
+
+def cmd_chart(db, args, now):
+    collect(db)
+    path = save_chart(db, args.days, now)
+    print(f"Saved in {path}")
+    if not args.no_open:
+        webbrowser.open(path.as_uri())
+
+
 def cmd_patterns(db, args, now):
     for name, pattern in load_patterns().items():
         print(f"{name}\n  {pattern['title']}. {pattern['you']}")
@@ -697,6 +875,7 @@ def cmd_apply(db, args, now):
 
 def cmd_daily(db, args, now):
     collect(db)
+    save_chart(db, CHART_DAYS, now)
     saved = sorted((home() / "reviews").glob("*.md"))
     waiting = []
     if not saved or now - saved[-1].stat().st_mtime >= 7 * DAY:
@@ -765,6 +944,9 @@ def main(argv=None):
     add("note", cmd_note, "write a short diary note")
     add("review", cmd_review, "show the figures and what is worth trying").add_argument("--days", type=positive, default=7)
     add("diary", cmd_diary, "look back day by day").add_argument("--days", type=positive, default=14)
+    chart = add("chart", cmd_chart, "see the figures as charts in your browser")
+    chart.add_argument("--days", type=positive, default=CHART_DAYS)
+    chart.add_argument("--no-open", action="store_true", help="only save the page")
     add("patterns", cmd_patterns, "list the changes you can try")
     trying = add("try", cmd_try, "start a trial of one pattern")
     trying.add_argument("pattern")
@@ -776,7 +958,7 @@ def main(argv=None):
     applying.add_argument("--to", default="~/.claude/CLAUDE.md")
     applying.add_argument("--write", action="store_true")
     add("recall", cmd_recall, "answer your own questions from a month ago")
-    add("daily", cmd_daily, "collect, and review once a week (for the schedule)")
+    add("daily", cmd_daily, "collect, refresh the chart page, and review once a week (for the schedule)")
     schedule = add("schedule", cmd_schedule, "run `daily` automatically (macOS)")
     schedule.add_argument("--write", action="store_true")
     schedule.add_argument("--remove", action="store_true")

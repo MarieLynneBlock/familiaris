@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Familiaris</title>
+<!-- The page `chart` fills in. Everything is inline: it loads nothing from the internet. -->
+<style>
+  /* A terminal dashboard, in the colours of the banner. Dark only, like the terminal it imitates. */
+  :root { color-scheme: dark; --page: #031115; --line: #2b5561; --grid: #12303a; --ink: #efe9dc;
+          --soft: #9dbbc0; --mark: #c9b4ff; --track: #0f2a33; }
+  * { box-sizing: border-box; }
+  body { margin: 0 auto; padding: 24px; max-width: 1500px; background: var(--page); color: var(--ink);
+         font: 14px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  h1, h2, p { margin: 0; font-size: 14px; font-weight: 400; }
+  p { color: var(--soft); }
+  .prompt::before { content: "~ $ "; color: var(--mark); }
+  .cursor::after { content: "\2588"; animation: blink 1.2s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) { .cursor::after { animation: none; } }
+  main { display: grid; gap: 22px 16px; margin: 24px 0 20px; }
+  @media (min-width: 1100px) { main { grid-template-columns: 1fr 1fr; } .wide { grid-column: 1 / -1; } }
+  section { position: relative; min-width: 0; border: 1px solid var(--line); padding: 18px 16px 12px; }
+  h2 { position: absolute; top: -11px; left: 12px; padding: 0 8px; background: var(--page); font-weight: 700; }
+  .tiles { display: flex; flex-wrap: wrap; gap: 4px 40px; }
+  .tiles span { color: var(--soft); }
+  .tiles span::after { content: ": "; }
+  .tiles strong { color: var(--mark); }
+  .plot { overflow-x: auto; margin-top: 8px; }
+  svg { display: block; width: 100%; min-width: 560px; height: auto; }
+  svg.shared { position: absolute; width: 0; min-width: 0; height: 0; }
+  svg text { fill: var(--soft); font-size: 14px; }
+  svg .value { fill: var(--ink); font-weight: 700; }
+  .grid { stroke: var(--grid); } .base { stroke: var(--line); }
+  .cell { fill: var(--mark); } .off { fill: var(--track); }
+  .column { fill: url(#stacked); } .bar { fill: url(#lined); } .track { fill: url(#empty); }
+  .hit { fill: transparent; outline: none; }
+  g:hover > .hit, g:focus-within > .hit { fill: rgb(239 233 220 / .1); }
+  .hit:focus-visible { stroke: var(--ink); }
+  details { margin-top: 8px; color: var(--soft); }
+  summary { cursor: pointer; list-style: none; }
+  summary::-webkit-details-marker { display: none; }
+  summary::before { content: "[+] "; color: var(--mark); }
+  [open] > summary::before { content: "[-] "; }
+  .table { overflow: auto; max-height: 320px; }
+  table { border-collapse: collapse; margin-top: 8px; }
+  th, td { padding: 2px 24px 2px 0; text-align: left; color: var(--ink); font-weight: 400; }
+  th { color: var(--soft); border-bottom: 1px dashed var(--line); }
+  #tip { position: fixed; display: none; pointer-events: none; max-width: 340px; padding: 8px 12px;
+         background: var(--page); border: 1px solid var(--mark); white-space: pre-line; color: var(--soft); }
+  #tip::first-line { color: var(--ink); font-weight: 700; }
+</style>
+</head>
+<body>
+<svg class="shared" aria-hidden="true"><!-- blocks for the bars, in step with the axes in familiaris.py -->
+  <pattern id="stacked" width="760" height="6" patternUnits="userSpaceOnUse"><rect class="cell" y="2" width="760" height="4"/></pattern>
+  <pattern id="lined" width="10" height="400" patternUnits="userSpaceOnUse"><rect class="cell" width="8" height="400"/></pattern>
+  <pattern id="empty" width="10" height="400" patternUnits="userSpaceOnUse"><rect class="off" width="8" height="400"/></pattern>
+</svg>
+<!-- content -->
+<div id="tip"></div>
+<script>
+  const tip = document.getElementById("tip");
+  function show(mark, x, y) {
+    tip.textContent = mark.dataset.tip;
+    tip.style.display = "block";
+    tip.style.left = Math.max(8, Math.min(x + 14, innerWidth - tip.offsetWidth - 8)) + "px";
+    tip.style.top = Math.max(8, Math.min(y + 14, innerHeight - tip.offsetHeight - 8)) + "px";
+  }
+  const hide = () => { tip.style.display = "none"; };
+  for (const mark of document.querySelectorAll("[data-tip]")) {
+    mark.addEventListener("pointermove", event => show(mark, event.clientX, event.clientY));
+    mark.addEventListener("pointerleave", hide);
+    mark.addEventListener("focus", () => {
+      const box = mark.getBoundingClientRect();
+      show(mark, box.left + box.width / 2, box.top + box.height / 3);
+    });
+    mark.addEventListener("blur", hide);
+  }
+</script>
+</body>
+</html>

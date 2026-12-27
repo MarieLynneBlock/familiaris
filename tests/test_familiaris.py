@@ -271,6 +271,43 @@ class Loop(Case):
         self.assertIn("Nothing here yet.", f.DIARY.read_text(encoding="utf-8"))
         self.assertEqual(f.DIARY.stat().st_mode & 0o777, 0o600)
 
+    def test_chart_shows_figures_and_no_notes(self):
+        self.assertIn("Nothing here yet.", f.chart_html(self.db, 30, NOON))
+        self.add(1, NOON)
+        self.add(2, NOON - 29 * f.DAY)
+        self.add(3, NOON - 31 * f.DAY)
+        self.db.execute("INSERT INTO notes (at, task, who, feel) VALUES (?, 'owls', 'me', 'same')", (NOON,))
+        for number, model in enumerate(("claude-opus-5-6", "other")):
+            self.db.execute("INSERT INTO replies VALUES (?, 'claude-code', 's', ?, ?, 0, 0, 0, 0, 0, 1000000)",
+                            (number, NOON, model))
+        page = f.chart_html(self.db, 30, NOON + 60)
+        for text in ("<strong>2</strong>", "2 of 30", "$20.00+", "not in the chart: other.", "1 prompt\nTue 10 Mar 2026"):
+            self.assertIn(text, page)
+        self.assertNotIn("owls", page)
+        for days in (1, 62, 63, 365, 2000):  # every period has to fit
+            self.assertIn("<svg", f.chart_html(self.db, days, NOON + 60))
+
+    def test_chart_axis(self):
+        self.assertEqual(f.ticks(7, True), [0, 2, 4, 6, 8])
+        self.assertEqual(f.ticks(0, True), [0, 1])
+        self.assertGreaterEqual(f.ticks(0.37, False)[-1], 0.37)
+
+    def test_chart_is_private_and_opens(self):
+        with mock.patch.object(f.webbrowser, "open") as opened:
+            self.run_command("chart", "--no-open")
+            opened.assert_not_called()
+            self.run_command("chart")
+            opened.assert_called_once()
+        path = self.folder / "data/chart.html"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn("http", path.read_text(encoding="utf-8"))
+
+    def test_daily_refreshes_the_chart_without_opening_it(self):
+        with mock.patch.object(f.webbrowser, "open") as opened, mock.patch.object(f.subprocess, "run"):
+            self.run_command("daily")
+        opened.assert_not_called()
+        self.assertIn("updated at", (self.folder / "data/chart.html").read_text(encoding="utf-8"))
+
     def test_git_ignores_the_diary(self):
         subprocess.run(["git", "check-ignore", "-q", "diary.md"], cwd=ROOT, check=True)
 

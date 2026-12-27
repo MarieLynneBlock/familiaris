@@ -19,9 +19,10 @@ days with the seven before.
 
 | Step | Command | What happens |
 |---|---|---|
-| Capture | `collect` | Reads the logs. `diary`, `review` and `verdict` do this for you |
+| Capture | `collect` | Reads the logs. `diary`, `chart`, `review` and `verdict` do this for you |
 | Reflect | `note` | Asks a few short questions about what you just did |
 | Look back | `diary` | Shows each day: how much AI you used, with which tools, what it would cost, and your notes |
+| See | `chart` | Opens a page with charts: prompts per day and per hour, and what Claude Code would cost |
 | Look | `review` | Shows the figures and at most three patterns worth trying |
 | Change | `try brief-first` | Starts a 14-day trial of one pattern |
 | Implement | `apply` | Puts the pattern in your agent's instructions |
@@ -43,14 +44,17 @@ After a `verdict drop`, run `apply` again to take the instruction out.
 
 ## Let it run by itself
 
-On macOS, this collects every day at 17:00, writes a review once a week and
-sends a notification when something is waiting for you:
+On macOS, this collects every day at 17:00, refreshes the `chart` page, writes a review
+once a week and sends a notification when something is waiting for you:
 
 ```bash
 uv run familiaris.py schedule           # shows what it would install
 uv run familiaris.py schedule --write   # installs it
 uv run familiaris.py schedule --remove
 ```
+
+The chart page is always the same file, `~/.familiaris/chart.html`, so you can
+bookmark it. It shows the time of its last update; run `chart` to refresh it at once.
 
 Collect regularly: tools may clean up old logs, and what is gone cannot be
 counted. What was collected stays.
@@ -78,7 +82,7 @@ cannot be read are counted and reported.
 
 ## Tokens and cost
 
-`diary` and `review` show the tokens, models and estimated cost of your Claude
+`diary`, `review` and `chart` show the tokens, models and estimated cost of your Claude
 Code sessions. Subagents count here, but not in the figures about your prompts.
 
 - The cost is what the tokens would cost through the API. On a subscription it is
@@ -96,6 +100,8 @@ Everything stays on your computer, in `~/.familiaris`, outside this repository.
 The one exception is `diary.md`: `diary` writes it in this folder so that you can
 read it in your editor. Git ignores it. Each run replaces it; use `--days 365` to
 look back further.
+`chart` saves its page in `~/.familiaris` too. The page holds figures only, not your
+notes, and loads nothing from the internet.
 Set `FAMILIARIS_HOME` to use another folder.
 
 From the logs it keeps, per prompt: the tool, session number, time, number of
