@@ -1,0 +1,6 @@
+title = "Two strikes"
+why = "After two corrections in a row, the conversation holds two failed attempts, and a third may only add to them."
+you = "If you have corrected it twice in a row, start a new session with one better prompt."
+agent = "If I correct you twice in a row, stop and write one new prompt that includes what we learned, so that I can start a fresh session with it."
+metric = "repeated_corrections"
+above = 15

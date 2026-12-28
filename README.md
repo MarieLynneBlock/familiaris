@@ -13,7 +13,8 @@ uv run familiaris.py review
 ```
 
 This reads the AI logs already on your computer and compares the last seven
-days with the seven before.
+days with the seven before. The habits and suggestions look back 28 days, because
+one week often holds too few cases. The habits are also split by tool.
 
 ## The dashboard
 
@@ -61,8 +62,10 @@ After a `verdict drop`, run `apply` again to take the instruction out.
 
 ## Let it run by itself
 
-On macOS, this collects every day at 17:00, refreshes the dashboard, writes a
-review once a week and sends a notification when something is waiting for you:
+On macOS, this collects every day at 17:00 and refreshes the dashboard. Once a week it
+writes a review and sends a notification with the one thing to do now: a habit
+to try, a reminder of the running trial, or its result. You need no notes for this, and you
+do not have to open the review:
 
 ```bash
 uv run familiaris.py schedule           # shows what it would install
@@ -137,6 +140,8 @@ paths. Your own notes are stored as you write them.
   and French. Many are missed.
 - Sessions started in a temporary folder are left out, because those are
   usually scripted tests. Other scripted sessions may still be counted.
+- Two corrections in a row count as a repeated correction. They may be about different
+  things.
 - Under 10 cases, no percentage is shown.
 - The lines in the patterns, such as 40%, are starting guesses. Change them.
 - A trial compares two periods. Different work in those weeks can also explain
@@ -155,5 +160,6 @@ metric = "thin_openers"
 above = 40
 ```
 
-`above` is the percentage from which the review suggests it. The metrics are
+`above` is the percentage from which the review suggests it. The review shows one pattern
+per metric at a time, and none that you judged before; you can still `try` those. The metrics are
 listed at the top of `familiaris.py`.

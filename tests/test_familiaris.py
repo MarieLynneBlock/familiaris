@@ -266,6 +266,51 @@ class Loop(Case):
         self.add(99, NOON + 50, correction=1)
         self.assertIn("restate-first", f.review_text(self.db, 7, NOON + 100))
 
+    def test_repeated_corrections_are_two_in_a_row_in_one_session(self):
+        for session, marks in {"a": (0, 1, 1), "b": (1, 0, 1), "c": (0, 1, 0), "d": (1, 1)}.items():
+            for number, mark in enumerate(marks):  # the sessions run at the same time
+                self.add(f"{session}{number}", NOON + number, session=session, correction=mark, source="copilot-cli")
+        metrics = f.figures(self.db, NOON, NOON + 100)[1]
+        self.assertEqual(metrics["repeated_corrections"], (100 / 3, 3))
+        self.assertEqual(f.figures(self.db, NOON, NOON + 100, "claude-code")[1]["repeated_corrections"], (0, 0))
+
+    def long_days(self, days):
+        for day in range(days):
+            for number in range(8):  # 2 hours and 20 minutes without a break
+                self.add(f"{day}-{number}", NOON - day * f.DAY + number * 1200, session=str(day), source="claude-code")
+
+    def test_suggestions_look_back_further_than_the_review(self):
+        self.long_days(12)
+        text = f.review_text(self.db, 7, NOON + 4 * 3600)
+        self.assertIn("`off-the-lead`", text)
+        self.assertIn("| | All | Claude Code |", text)
+        self.assertIn("without a break | 100% of 12 | - |", text)
+        self.assertNotIn("How you felt", text)
+
+    def test_one_suggestion_per_metric_and_none_that_was_judged(self):
+        for number in range(f.ENOUGH):
+            self.add(number, NOON + number, correction=1)
+        def names():
+            return [name for name, _, _ in f.suggestions(self.db, 28, NOON + 100)]
+        self.assertEqual(names(), ["restate-first"])
+        self.db.execute("INSERT INTO trials (pattern, start, days, verdict) VALUES ('restate-first', ?, 14, 'drop')", (NOON,))
+        self.assertEqual(names(), ["rough-version-first"])
+
+    def test_review_shows_how_it_felt(self):
+        for feel in ("worse", "worse", "better"):
+            self.db.execute("INSERT INTO notes (at, task, who, feel, question) VALUES (?, 'owls', 'agent', ?, '')", (NOON, feel))
+        self.assertIn("| agent | 1 | 0 | 2 |", f.review_text(self.db, 7, NOON + 100))
+
+    def test_weekly_message_works_without_notes_or_the_review(self):
+        now = NOON + 4 * 3600
+        self.assertEqual(f.weekly_message(self.db, now), "Nothing stands out this week.")
+        self.long_days(12)
+        self.assertIn("`try off-the-lead`", f.weekly_message(self.db, now))
+        self.db.execute("INSERT INTO trials (pattern, start, days) VALUES ('off-the-lead', ?, 14)", (now - f.DAY,))
+        self.assertIn("Still trying: Off the lead.", f.weekly_message(self.db, now))
+        self.db.execute("UPDATE trials SET start = ?", (now - 14 * f.DAY,))
+        self.assertIn("ready for `verdict`", f.weekly_message(self.db, now))
+
     def test_trial_from_start_to_dropped(self):
         target = self.folder / "CLAUDE.md"
         target.write_text("# Mine\n", encoding="utf-8")
@@ -362,7 +407,8 @@ class Loop(Case):
 
     def test_daily_refreshes_the_chart_without_opening_it(self):
         with mock.patch.object(f.webbrowser, "open") as opened, mock.patch.object(f.subprocess, "run"):
-            self.run_command("daily")
+            self.assertIn("Nothing stands out", self.run_command("daily"))
+            self.assertEqual(self.run_command("daily"), "")  # the message comes once a week
         opened.assert_not_called()
         self.assertIn("updated at", (self.folder / "data/chart.html").read_text(encoding="utf-8"))
 
