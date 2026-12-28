@@ -23,6 +23,7 @@
   .key { margin-right: 24px; }
   .key::before { content: "\25a0  "; color: var(--accent); }
   .claude-code { --accent: var(--lilac); } .copilot-cli { --accent: var(--teal); } .vscode-chat { --accent: var(--petrol-blue); }
+  .all { --accent: var(--ink); }
   .cursor::after { content: "\2588"; animation: blink 1.2s steps(1) infinite; }
   @keyframes blink { 50% { opacity: 0; } }
   @media (prefers-reduced-motion: reduce) { .cursor::after { animation: none; } }
@@ -33,7 +34,12 @@
   section:not(.wide) { display: grid; grid-row: span 3; grid-template-rows: subgrid; grid-template-columns: minmax(0, 1fr); row-gap: 0; }
   h2 { position: absolute; top: -11px; left: 12px; padding: 0 8px; background: var(--petrol);
        font-weight: 700; }
-  .wide tr:last-child td { border-top: 1px dashed var(--line); font-weight: 700; }
+  .total tr:last-child td { border-top: 1px dashed var(--line); font-weight: 700; }
+  .split { display: grid; gap: 16px 32px; }
+  .split > * { min-width: 0; }
+  @media (min-width: 1260px) { .split { grid-template-columns: 1fr 1fr; } }
+  .split p { margin-bottom: 8px; }
+  .do { color: var(--ink); font-size: 20px; line-height: 1.4; }
   .plot { overflow-x: auto; margin-top: 8px; }
   svg { display: block; width: 100%; min-width: 560px; height: auto; }
   svg.shared { position: absolute; width: 0; min-width: 0; height: 0; }
@@ -45,6 +51,9 @@
   .column.copilot-cli { fill: url(#up-copilot-cli); } .bar.copilot-cli { fill: url(#along-copilot-cli); }
   .column.vscode-chat { fill: url(#up-vscode-chat); } .bar.vscode-chat { fill: url(#along-vscode-chat); }
   .track { fill: url(#empty); } rect.night { fill: var(--night); }
+  .trend { stroke: var(--accent); stroke-width: 2; stroke-linecap: round; }
+  .dot { fill: var(--accent); stroke: var(--page); stroke-width: 2; }
+  .limit { stroke: var(--soft); stroke-dasharray: 4 4; } rect.trial { fill: var(--night); }
   .hit { fill: transparent; outline: none; }
   g:hover > .hit, g:focus-within > .hit { fill: rgb(239 233 220 / .1); }
   .hit:focus-visible { stroke: var(--ink); }

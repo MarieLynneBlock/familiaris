@@ -36,6 +36,8 @@ RECALL_AFTER = 30        # days
 TRIAL_DAYS = 14
 HABIT_DAYS = 28          # suggestions look back this far, because a week holds too few cases
 CHART_DAYS = 30
+TREND_WEEKS = 12
+TREND_DAYS = 14          # each point of the trend looks back this far, as long as a normal trial
 
 TOKENS = ("input", "cache_read", "cache_5m", "cache_1h", "output")
 TOOLS = {"claude-code": "Claude Code", "copilot-cli": "Copilot CLI", "vscode-chat": "VS Code chat"}
@@ -781,6 +783,50 @@ def bars(items, form):
     return "".join(out) + "</svg>"
 
 
+def trend_lines(ends, series, limit, trial):
+    """Percentages over time as SVG, one line per series. `series` maps a name to a value or None per point:
+    None is a gap. `trial` is None or the (start, end) that gets a shaded background."""
+    left, right, top, bottom, high = 56, 84, 26, 28, 220
+    axis = ticks(max([limit, *(v for values in series.values() for v in values if v is not None)]), True)
+    slot, plot, floor = (760 - left - right) / len(ends), high - top - bottom, high - bottom
+
+    def across(at):
+        return min(760 - right, max(left, 760 - right - slot * (0.5 + (ends[-1] - at) / (7 * DAY))))
+
+    def up(value):
+        return floor - plot * value / axis[-1]
+
+    out = [f'<svg viewBox="0 0 760 {high}">']
+    if trial:
+        start, end = across(trial[0]), across(min(trial[1], ends[-1]))
+        out.append(f'<rect class="trial" x="{start:.1f}" y="{top}" width="{max(2, end - start):.1f}" height="{plot}"/>'
+                   f'<text x="{max(end, start + 2):.1f}" y="{top - 8}" text-anchor="end">trial</text>')
+    for tick in axis:
+        out.append(f'<line class="{"grid" if tick else "base"}" x1="{left}" x2="{760 - right}" y1="{up(tick):.1f}" y2="{up(tick):.1f}"/>'
+                   f'<text x="{left - 8}" y="{up(tick) + 4:.1f}" text-anchor="end">{tick}%</text>')
+    out.append(f'<line class="limit" x1="{left}" x2="{760 - right}" y1="{up(limit):.1f}" y2="{up(limit):.1f}"/>'
+               f'<text x="{760 - right + 8}" y="{up(limit) + 4:.1f}">line {limit}%</text>')
+    for name, values in reversed(series.items()):  # the first one ends up on top
+        points = [None if v is None else (across(at), up(v)) for at, v in zip(ends, values)]
+        for one, two in zip(points, points[1:]):
+            if one and two:
+                out.append(f'<line class="trend {name}" x1="{one[0]:.1f}" y1="{one[1]:.1f}" x2="{two[0]:.1f}" y2="{two[1]:.1f}"/>')
+        out += [f'<circle class="dot {name}" cx="{p[0]:.1f}" cy="{p[1]:.1f}" r="5"/>' for p in points if p]
+    every = math.ceil(len(ends) / 6)
+    for number, at in enumerate(ends):
+        day = datetime.fromtimestamp(at)
+        tip = [f"{TREND_DAYS} days to {day:%d %b %Y}", ""] + [
+            f"{TOOLS.get(name, 'All tools')}: {percent(values[number])}" for name, values in series.items()]
+        out.append(mark("", (across(at) - slot / 2, top, slot, plot), "\n".join(tip)))
+        if (len(ends) - 1 - number) % every == 0:
+            out.append(f'<text x="{across(at):.1f}" y="{high - 8}" text-anchor="middle">{day:%d %b}</text>')
+    return "".join(out) + "</svg>"
+
+
+def percent(value):
+    return "too few" if value is None else f"{value:.0f}%"
+
+
 def html_table(head, rows):
     """A table. The first cell of a row can be a tool, which then gets its name and colour."""
     def cells(tag, values):
@@ -795,6 +841,55 @@ def html_table(head, rows):
 def section(title, note, svg, head, rows):
     return (f'<section><h2>{escape(title)}</h2><p>{escape(note)}</p><div class="plot">{svg}</div>'
             f"<details><summary>Show as a table</summary>{html_table(head, rows)}</details></section>")
+
+
+def trend(db, metric, now):
+    """The metric every week, for all tools together and for each one. None where there are too few cases."""
+    ends = [now - 7 * DAY * n for n in reversed(range(TREND_WEEKS))]
+    start = ends[0] - TREND_DAYS * DAY
+    used = {r["source"] for r in db.execute("SELECT DISTINCT source FROM prompts WHERE at >= ? AND at < ?", (start, now))}
+    tools = [tool for tool in TOOLS if tool in used] if metric in PER_TOOL else []
+    series = {}
+    for name, source in [("all", None), *((tool, tool) for tool in tools if len(tools) > 1)]:
+        found = [figures(db, end - TREND_DAYS * DAY, end, source)[1][metric] for end in ends]
+        series[name] = [value if cases >= ENOUGH else None for value, cases in found]
+    known = [n for n in range(len(ends)) if any(values[n] is not None for values in series.values())]
+    first = known[0] if known else len(ends)
+    return ends[first:], {name: values[first:] for name, values in series.items()}
+
+
+def habit_section(db, now):
+    """The one habit to work on now: the open trial, or else the first suggestion."""
+    patterns, trial = load_patterns(), open_trial(db)
+    if trial and trial["pattern"] in patterns:
+        name, end = trial["pattern"], trial["start"] + trial["days"] * DAY
+        pattern = patterns[name]
+        state = (f"Trial, day {int((now - trial['start']) // DAY) + 1} of {trial['days']}, until {date(end)}." if now < end
+                 else "The trial is over. Decide with `verdict keep` or `verdict drop`.")
+        numbers = compare_trial(db, trial, pattern, now)
+    else:
+        hits = [] if trial else suggestions(db, HABIT_DAYS, now)
+        if not hits:
+            return '<section class="wide"><h2>Your habit now</h2><p>Nothing stands out.</p></section>'
+        name, pattern, value = hits[0]
+        state = f"Suggested, not started yet. Start it with `try {name}`."
+        numbers = f"{METRICS[pattern['metric']]}: {show(value)} in the last {HABIT_DAYS} days, the line is {pattern['above']}%."
+    text = (f'<div><p>{escape(state.replace("`", ""))}</p><p class="do">{escape(pattern["you"])}</p>'
+            f'<p>{escape(pattern["why"])}</p><p>{escape(numbers)}</p></div>')
+    ends, series = trend(db, pattern["metric"], now)
+    if len(ends) < 2:
+        plot = "<div><p>Too few cases for a trend yet.</p></div>"
+    else:
+        names = {key: TOOLS.get(key, "All tools") for key in series}
+        keys = "".join(f'<span class="key {key}">{label}</span>' for key, label in names.items())
+        rows = [(f"{datetime.fromtimestamp(at):%d %b %Y}", *(percent(values[n]) for values in series.values()))
+                for n, at in enumerate(ends)]
+        svg = trend_lines(ends, series, pattern["above"], trial and (trial["start"], trial["start"] + trial["days"] * DAY))
+        plot = (f'<div><p>{escape(METRICS[pattern["metric"]])}. Lower is better. Each point covers the {TREND_DAYS} days before it. '
+                f'Above the dashed line, this habit is suggested.</p>'
+                f'<p>{keys}</p><div class="plot">{svg}</div>'
+                f'<details><summary>Show as a table</summary>{html_table([f"{TREND_DAYS} days to", *names.values()], rows)}</details></div>')
+    return f'<section class="wide"><h2>Your habit now: {escape(pattern["title"])}</h2><div class="split">{text}{plot}</div></section>'
 
 
 def chart_html(db, days, now):
@@ -858,13 +953,15 @@ def chart_html(db, days, now):
     end = '</main><p class="prompt cursor"></p>'
     if not (prompts or replies):
         return "".join(out) + "<section><p>Nothing here yet.</p></section>" + end
+    out.append(habit_section(db, now))
+
     def summary(name, asked, used):
         active = len({datetime.fromtimestamp(r["at"]).date() for r in asked})
         return (name, f"{len(asked):,}", f"{active} of {days}", show_in(used), short(tokens_out(used)) if used else "-",
                 show_cost(used, prices))
 
     by_tool = [grouped(rows, "source") for rows in (prompts, replies)]
-    out.append('<section class="wide"><h2>Per tool</h2>' + html_table(
+    out.append('<section class="wide total"><h2>Per tool</h2>' + html_table(
         ["Tool", "Prompts", "Active days", "Tokens in", "Tokens out", "Cost, estimate"],
         [*(summary(tool, by_tool[0].get(tool, []), by_tool[1].get(tool, [])) for tool in TOOLS),
          summary("Total", prompts, replies)]) + "</section>")
@@ -1020,6 +1117,7 @@ def cmd_try(db, args, now):
     if trial:
         sys.exit(f"`{trial['pattern']}` is still running. One change at a time, or you cannot tell what helped.")
     start_trial(db, args.pattern, args.days, now)
+    save_chart(db, CHART_DAYS, now)
     pattern = patterns[args.pattern]
     print(f"{pattern['title']}, until {date(now + args.days * DAY)}.\nYou: {pattern['you']}")
     if pattern.get("agent"):
@@ -1041,6 +1139,7 @@ def cmd_verdict(db, args, now):
         sys.exit(f"The trial runs until {date(end)}. Add --early to decide now.")
     db.execute("UPDATE trials SET verdict = ?, ended = ? WHERE id = ?", (args.verdict, now, trial["id"]))
     db.commit()
+    save_chart(db, CHART_DAYS, now)
     print(f"`{trial['pattern']}`: {args.verdict}. Run `apply` to update your agent's instructions.")
 
 
@@ -1093,11 +1192,12 @@ def notify(message):
 
 def cmd_daily(db, args, now):
     collect(db)
-    save_chart(db, CHART_DAYS, now)
-    saved = sorted((home() / "reviews").glob("*.md"))
+    message, saved = "", sorted((home() / "reviews").glob("*.md"))
     if not saved or now - saved[-1].stat().st_mtime >= 7 * DAY:
         message = weekly_message(db, now)  # first, so that the review shows a trial that starts now
         save_review(review_text(db, 7, now), now)
+    save_chart(db, CHART_DAYS, now)  # after the weekly part, so that the page shows the new trial
+    if message:
         notify(message)
 
 

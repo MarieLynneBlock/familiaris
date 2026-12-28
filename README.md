@@ -22,9 +22,13 @@ one week often holds too few cases. The habits are also split by tool.
 uv run familiaris.py chart
 ```
 
-![The chart page, styled like a terminal. A table compares prompts, active days, tokens and estimated cost for Claude Code, Copilot CLI and VS Code chat. Below it are charts of prompts per day, prompts by hour, cost per day and cost per model.](.github/assets/dashboard.png)
+![The chart page, styled like a terminal. At the top is the habit on trial, with what to do and a line chart per tool. Below it, a table compares prompts, active days, tokens and estimated cost for Claude Code, Copilot CLI and VS Code chat, followed by charts of prompts per day, prompts by hour, cost per day and cost per model.](.github/assets/dashboard.png)
 
 *An example with made-up figures.*
+
+The top shows the one habit to work on now: the running trial, or else the first
+suggestion. It says what to do and how the habit changed over the last 12 weeks, whatever
+`--days` is. A gap in a line means too few cases.
 
 Each tool keeps its own colour in every chart, and the shaded hours are the night.
 Point at a bar for the details, or open the table under a chart. Use `--days 90` to
@@ -32,6 +36,7 @@ look back further.
 
 The page is always the same file, `~/.familiaris/chart.html`, so you can bookmark it.
 It shows the time of its last update; run `chart` to refresh it.
+`try` and `verdict` refresh it too, without reading the logs again.
 
 ## The loop
 

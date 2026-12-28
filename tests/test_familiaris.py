@@ -322,6 +322,7 @@ class Loop(Case):
         with mock.patch.object(f.subprocess, "run"):
             self.assertIn("New trial until", self.run_command("daily"))
         self.assertEqual(f.open_trial(self.db)["pattern"], "restate-first")
+        self.assertIn("Trial, day 1 of 14", (self.folder / "data/chart.html").read_text(encoding="utf-8"))
         [review] = (self.folder / "data/reviews").glob("*.md")
         self.assertIn("Trial `restate-first` runs until", review.read_text(encoding="utf-8"))
         self.assertFalse((self.folder / ".claude/CLAUDE.md").exists())
@@ -404,6 +405,35 @@ class Loop(Case):
         self.assertIn("2 prompts\nTue 10 Mar 2026\n\nClaude Code: 1\nCopilot CLI: 1", page)
         for days in (1, 62, 63, 365, 2000):  # every period has to fit
             self.assertIn("<svg", f.chart_html(self.db, days, NOON + 60))
+
+    def test_chart_starts_with_the_habit(self):
+        now = NOON + 4 * 3600
+        self.add(0, NOON, source="claude-code")
+        self.assertIn("Nothing stands out.", f.chart_html(self.db, 30, now))
+        self.db.execute("DELETE FROM prompts")
+        self.long_days(40)
+        page = f.chart_html(self.db, 30, now)
+        self.assertIn("Start it with try off-the-lead.", page)
+        self.assertIn("All tools: 100%", page)
+        self.assertNotIn('class="trial"', page)
+        self.assertLess(page.index("Your habit now"), page.index("Per tool"))
+        f.start_trial(self.db, "off-the-lead", 14, now - 2 * f.DAY)
+        page = f.chart_html(self.db, 30, now)
+        self.assertIn("Trial, day 3 of 14, until 22 Mar 2026.", page)
+        self.assertIn('class="trial"', page)
+        self.db.execute("UPDATE trials SET start = ?", (now - 14 * f.DAY,))
+        self.assertIn("The trial is over.", f.chart_html(self.db, 30, now))
+
+    def test_trend_has_gaps_and_splits_by_tool(self):
+        for tool, days in (("claude-code", (0, 21)), ("copilot-cli", (0,))):
+            for day in days:
+                for number in range(f.ENOUGH):
+                    self.add(f"{tool}{day}-{number}", NOON - day * f.DAY - number, source=tool, correction=number % 2)
+        ends, series = f.trend(self.db, "corrections", NOON + 1)
+        self.assertEqual(series, {"all": [50, 50, None, 50], "claude-code": [50, 50, None, 50],
+                                  "copilot-cli": [None, None, None, 50]})
+        self.assertEqual(len(ends), 4)
+        self.assertEqual(list(f.trend(self.db, "long_stretches", NOON + 1)[1]), ["all"])
 
     def test_chart_axis(self):
         self.assertEqual(f.ticks(7, True), [0, 2, 4, 6, 8])
