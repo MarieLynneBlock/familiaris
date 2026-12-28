@@ -13,7 +13,8 @@ uv run familiaris.py review
 ```
 
 This reads the AI logs already on your computer and compares the last seven
-days with the seven before.
+days with the seven before. The habits and suggestions look back 28 days, because
+one week often holds too few cases. The habits are also split by tool.
 
 ## The dashboard
 
@@ -21,9 +22,13 @@ days with the seven before.
 uv run familiaris.py chart
 ```
 
-![The chart page, styled like a terminal. A table compares prompts, active days, tokens and estimated cost for Claude Code, Copilot CLI and VS Code chat. Below it are charts of prompts per day, prompts by hour, cost per day and cost per model.](.github/assets/dashboard.png)
+![The chart page, styled like a terminal. At the top is the habit on trial, with what to do and a line chart per tool. Below it, a table compares prompts, active days, tokens and estimated cost for Claude Code, Copilot CLI and VS Code chat, followed by charts of prompts per day, prompts by hour, cost per day and cost per model.](.github/assets/dashboard.png)
 
 *An example with made-up figures.*
+
+The top shows the one habit to work on now: the running trial, or else the first
+suggestion. It says what to do and how the habit changed over the last 12 weeks, whatever
+`--days` is. A gap in a line means too few cases.
 
 Each tool keeps its own colour in every chart, and the shaded hours are the night.
 Point at a bar for the details, or open the table under a chart. Use `--days 90` to
@@ -31,6 +36,7 @@ look back further.
 
 The page is always the same file, `~/.familiaris/chart.html`, so you can bookmark it.
 It shows the time of its last update; run `chart` to refresh it.
+`try` and `verdict` refresh it too, without reading the logs again.
 
 ## The loop
 
@@ -41,7 +47,7 @@ It shows the time of its last update; run `chart` to refresh it.
 | Look back | `diary` | Shows each day: how much AI you used, with which tools, what it would cost, and your notes |
 | See | `chart` | Opens the dashboard, which compares your tools |
 | Look | `review` | Shows the figures and at most three patterns worth trying |
-| Change | `try brief-first` | Starts a 14-day trial of one pattern |
+| Change | `try brief-first` | Starts a 14-day trial of one pattern. The schedule can do this for you |
 | Implement | `apply` | Puts the pattern in your agent's instructions |
 | Judge | `verdict`, then `verdict keep` or `verdict drop` | Compares the trial with the same number of days before it |
 | Remember | `recall` | Asks your own questions back after 30 days |
@@ -61,8 +67,10 @@ After a `verdict drop`, run `apply` again to take the instruction out.
 
 ## Let it run by itself
 
-On macOS, this collects every day at 17:00, refreshes the dashboard, writes a
-review once a week and sends a notification when something is waiting for you:
+On macOS, this collects every day at 17:00 and refreshes the dashboard. Once a week it
+writes a review and sends a notification with the one thing to do now. When no trial is
+open, it starts one with the first suggestion and tells you what to do. Later it reminds you of
+the trial and shows its result. You need no notes for this, and you do not have to open the review:
 
 ```bash
 uv run familiaris.py schedule           # shows what it would install
@@ -74,7 +82,9 @@ Collect regularly: tools may clean up old logs, and what is gone cannot be
 counted. What was collected stays.
 
 Notes, recall and verdicts are not automated. Those are the parts you have to
-do yourself.
+do yourself. The next trial starts only after your verdict on the last one; to stop one you do not
+want, use `verdict drop --early`. The schedule never changes your agent's instructions:
+that takes `apply --write`.
 
 ## The experiment
 
@@ -137,6 +147,8 @@ paths. Your own notes are stored as you write them.
   and French. Many are missed.
 - Sessions started in a temporary folder are left out, because those are
   usually scripted tests. Other scripted sessions may still be counted.
+- Two corrections in a row count as a repeated correction. They may be about different
+  things.
 - Under 10 cases, no percentage is shown.
 - The lines in the patterns, such as 40%, are starting guesses. Change them.
 - A trial compares two periods. Different work in those weeks can also explain
@@ -155,5 +167,6 @@ metric = "thin_openers"
 above = 40
 ```
 
-`above` is the percentage from which the review suggests it. The metrics are
+`above` is the percentage from which the review suggests it. The review shows one pattern
+per metric at a time, and none that you judged before; you can still `try` those. The metrics are
 listed at the top of `familiaris.py`.

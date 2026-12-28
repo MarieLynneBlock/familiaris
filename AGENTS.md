@@ -13,6 +13,11 @@ Read [README.md](README.md) first. It describes the loop and the commands.
 - `collect` stores counts, times and well-known model names only. Never store or print prompt text,
   file paths, or project names from the logs.
 - `apply`, `schedule`: do not run them with `--write` unless the user asks.
+- `try`, `verdict` and `daily` change the user's trials, and `daily` can start one by itself. Do not
+  run them on the user's data unless asked.
+- An installed schedule runs `familiaris.py` from this folder every day at 17:00, uncommitted changes
+  included. Do not leave the code broken.
+- `daily` never changes agent instructions and never gives a verdict. Those stay with the user.
 - No AI tool may appear as author, committer or co-author. After a fresh clone,
   run `git config core.hooksPath .githooks`, so that the pre-push check works.
 - Do not commit or push unless asked.
@@ -26,6 +31,7 @@ Read the file for the task first. Not every tool loads these by itself.
 | Before you | Read |
 |---|---|
 | Change the readers, storage or metrics | [collect.instructions.md](.github/instructions/collect.instructions.md) |
+| Change the dashboard or its example image | [dashboard.instructions.md](.github/instructions/dashboard.instructions.md) |
 | Add or edit a pattern | [patterns.instructions.md](.github/instructions/patterns.instructions.md) |
 | Change tests, or run a command to try it | [tests.instructions.md](.github/instructions/tests.instructions.md) |
 | Commit | [commits.instructions.md](.github/instructions/commits.instructions.md) |

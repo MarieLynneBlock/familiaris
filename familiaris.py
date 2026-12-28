@@ -33,7 +33,11 @@ LONG_STRETCH = 2 * 3600
 LATE_FROM, LATE_UNTIL = 22, 6
 ENOUGH = 10              # below this many cases, a percentage says nothing
 RECALL_AFTER = 30        # days
+TRIAL_DAYS = 14
+HABIT_DAYS = 28          # suggestions look back this far, because a week holds too few cases
 CHART_DAYS = 30
+TREND_WEEKS = 12
+TREND_DAYS = 14          # each point of the trend looks back this far, as long as a normal trial
 
 TOKENS = ("input", "cache_read", "cache_5m", "cache_1h", "output")
 TOOLS = {"claude-code": "Claude Code", "copilot-cli": "Copilot CLI", "vscode-chat": "VS Code chat"}
@@ -42,12 +46,15 @@ CREDIT = 0.01  # dollars per GitHub AI credit
 METRICS = {  # every one of these is a percentage where lower is better
     "thin_openers": f"Sessions opened with under {THIN_WORDS} words",
     "corrections": "Prompts that correct the agent (rough guess)",
+    "repeated_corrections": "Sessions of 3 or more prompts with two corrections in a row (rough guess)",
     "stopped": "Prompts where you stopped or refused the agent",
     "long_sessions": f"Sessions with over {LONG_SESSION} prompts",
     "long_stretches": "Active days with over 2 hours without a break",
     "late": f"Prompts between {LATE_FROM}:00 and {LATE_UNTIL:02}:00",
     "agent_did_it": "Diary notes where the agent did the work",
 }
+
+PER_TOOL = [key for key in METRICS if key not in ("long_stretches", "agent_did_it")]  # those are about your whole day
 
 # English, Dutch and French openings that usually mean "not like that".
 CORRECTION = re.compile(
@@ -354,14 +361,18 @@ def collect(db):
 
 # --- Figures ---------------------------------------------------------------
 
-def figures(db, start, end):
-    """Return counts, and per metric (percentage, number of cases)."""
-    rows = db.execute("SELECT * FROM prompts WHERE at >= ? AND at < ? ORDER BY at",
-                      (start, end)).fetchall()
+def figures(db, start, end, source=None):
+    """Return counts, and per metric (percentage, number of cases). `source` limits the prompts to one tool."""
+    rows = db.execute("SELECT * FROM prompts WHERE at >= ? AND at < ? AND source = COALESCE(?, source) ORDER BY at",
+                      (start, end, source)).fetchall()
     notes = db.execute("SELECT who FROM notes WHERE at >= ? AND at < ?", (start, end)).fetchall()
     sessions, days, stretch, previous = defaultdict(int), {}, 0, None
+    corrected, repeated = {}, set()  # per session: was the last prompt a correction, and were two in a row
     for row in rows:
         sessions[row["session"]] += 1
+        if row["correction"] and corrected.get(row["session"]):
+            repeated.add(row["session"])
+        corrected[row["session"]] = row["correction"]
         stretch = stretch + row["at"] - previous if previous and row["at"] - previous <= STRETCH_GAP else 0
         previous = row["at"]
         day = datetime.fromtimestamp(row["at"]).date()
@@ -378,6 +389,7 @@ def figures(db, start, end):
     return {"prompts": len(rows), "sessions": len(sessions), "active days": len(days)}, {
         "thin_openers": share(lambda r: r["words"] < THIN_WORDS, (r for r in rows if r["opener"])),
         "corrections": share(lambda r: r["correction"], rows),
+        "repeated_corrections": share(lambda s: s in repeated, (s for s, n in sessions.items() if n >= 3)),
         "stopped": share(lambda r: r["stopped"], rows),
         "long_sessions": share(lambda n: n > LONG_SESSION, sessions.values()),
         "long_stretches": share(lambda s: s > LONG_STRETCH, days.values()),
@@ -534,24 +546,60 @@ def compare_trial(db, trial, pattern, now):
     return text
 
 
+def suggestions(db, days, now):
+    """At most three patterns to try, as (name, pattern, value). One per metric, and none that was judged before."""
+    current = figures(db, now - days * DAY, now)[1]
+    judged = {r["pattern"] for r in db.execute("SELECT pattern FROM trials WHERE verdict IS NOT NULL")}
+    hits = [(name, p, current[p["metric"]]) for name, p in load_patterns().items()
+            if name not in judged and current[p["metric"]][1] >= ENOUGH and current[p["metric"]][0] > p["above"]]
+    best = {}
+    for hit in sorted(hits, key=lambda hit: hit[2][0] / hit[1]["above"], reverse=True):
+        best.setdefault(hit[1]["metric"], hit)
+    return list(best.values())[:3]
+
+
+def habits_text(db, days, now):
+    """The habits over a longer time, for all tools together and for each one."""
+    start = now - days * DAY
+    used = {r["source"] for r in db.execute("SELECT DISTINCT source FROM prompts WHERE at >= ? AND at < ?", (start, now))}
+    tools = [tool for tool in TOOLS if tool in used]
+    everything, split = figures(db, start, now)[1], {tool: figures(db, start, now, tool)[1] for tool in tools}
+    out = ["", f"## Habits, the last {days} days", "",
+           "| | " + " | ".join(["All", *(TOOLS[tool] for tool in tools)]) + " |", "|---|---" + "|---" * len(tools) + "|"]
+    for key, label in METRICS.items():
+        cells = [show(everything[key]), *(show(split[tool][key]) if key in PER_TOOL else "-" for tool in tools)]
+        out.append(f"| {label} | " + " | ".join(cells) + " |")
+    return out
+
+
+def feel_text(db, days, now):
+    """How the work felt, by who did it. Empty without notes: the review does not need them."""
+    rows = db.execute("SELECT who, SUM(feel = 'better') AS better, SUM(feel = 'same') AS same, SUM(feel = 'worse') AS worse "
+                      "FROM notes WHERE at >= ? AND at < ? GROUP BY who", (now - days * DAY, now)).fetchall()
+    if not rows:
+        return []
+    return ["", f"## How you felt afterwards, the last {days} days", "",
+            "| Who did the work | Better | Same | Worse |", "|---|---|---|---|",
+            *(f"| {r['who']} | {r['better']} | {r['same']} | {r['worse']} |" for r in rows)]
+
+
 def review_text(db, days, now):
-    patterns = load_patterns()
+    patterns, habit_days = load_patterns(), max(days, HABIT_DAYS)
     counts, current = figures(db, now - days * DAY, now)
     earlier_counts, earlier = figures(db, now - 2 * days * DAY, now - days * DAY)
     out = [f"# Review, {date(now)}", "", f"The last {days} days, next to the {days} days before.", "",
            "| | Now | Before |", "|---|---|---|"]
     out += [f"| {name.capitalize()} | {counts[name]} | {earlier_counts[name]} |" for name in counts]
     out += [f"| {label} | {show(current[key])} | {show(earlier[key])} |" for key, label in METRICS.items()]
+    out += habits_text(db, habit_days, now)
+    out += feel_text(db, habit_days, now)
     out += usage_text(db, days, now)
 
-    out += ["", "## Worth trying", ""]
-    kept = {r["pattern"] for r in db.execute("SELECT pattern FROM trials WHERE verdict = 'keep'")}
-    hits = [(current[p["metric"]][0] / p["above"], name, p) for name, p in patterns.items()
-            if name not in kept and current[p["metric"]][1] >= ENOUGH
-            and current[p["metric"]][0] > p["above"]]
-    for _, name, pattern in sorted(hits, key=lambda hit: hit[0], reverse=True)[:3]:
-        out += [f"- **{pattern['title']}** (`{name}`): {show(current[pattern['metric']])}, "
-                f"the line is {pattern['above']}%. {pattern['you']}"]
+    out += ["", "## Worth trying", "", f"Based on the last {habit_days} days.", ""]
+    hits = suggestions(db, habit_days, now)
+    for name, pattern, value in hits:
+        out += [f"- **{pattern['title']}** (`{name}`). {METRICS[pattern['metric']]}: {show(value)}, "
+                f"the line is {pattern['above']}%. {pattern['why']} {pattern['you']}"]
     if not hits:
         out.append("Nothing stands out.")
 
@@ -735,6 +783,50 @@ def bars(items, form):
     return "".join(out) + "</svg>"
 
 
+def trend_lines(ends, series, limit, trial):
+    """Percentages over time as SVG, one line per series. `series` maps a name to a value or None per point:
+    None is a gap. `trial` is None or the (start, end) that gets a shaded background."""
+    left, right, top, bottom, high = 56, 84, 26, 28, 220
+    axis = ticks(max([limit, *(v for values in series.values() for v in values if v is not None)]), True)
+    slot, plot, floor = (760 - left - right) / len(ends), high - top - bottom, high - bottom
+
+    def across(at):
+        return min(760 - right, max(left, 760 - right - slot * (0.5 + (ends[-1] - at) / (7 * DAY))))
+
+    def up(value):
+        return floor - plot * value / axis[-1]
+
+    out = [f'<svg viewBox="0 0 760 {high}">']
+    if trial:
+        start, end = across(trial[0]), across(min(trial[1], ends[-1]))
+        out.append(f'<rect class="trial" x="{start:.1f}" y="{top}" width="{max(2, end - start):.1f}" height="{plot}"/>'
+                   f'<text x="{max(end, start + 2):.1f}" y="{top - 8}" text-anchor="end">trial</text>')
+    for tick in axis:
+        out.append(f'<line class="{"grid" if tick else "base"}" x1="{left}" x2="{760 - right}" y1="{up(tick):.1f}" y2="{up(tick):.1f}"/>'
+                   f'<text x="{left - 8}" y="{up(tick) + 4:.1f}" text-anchor="end">{tick}%</text>')
+    out.append(f'<line class="limit" x1="{left}" x2="{760 - right}" y1="{up(limit):.1f}" y2="{up(limit):.1f}"/>'
+               f'<text x="{760 - right + 8}" y="{up(limit) + 4:.1f}">line {limit}%</text>')
+    for name, values in reversed(series.items()):  # the first one ends up on top
+        points = [None if v is None else (across(at), up(v)) for at, v in zip(ends, values)]
+        for one, two in zip(points, points[1:]):
+            if one and two:
+                out.append(f'<line class="trend {name}" x1="{one[0]:.1f}" y1="{one[1]:.1f}" x2="{two[0]:.1f}" y2="{two[1]:.1f}"/>')
+        out += [f'<circle class="dot {name}" cx="{p[0]:.1f}" cy="{p[1]:.1f}" r="5"/>' for p in points if p]
+    every = math.ceil(len(ends) / 6)
+    for number, at in enumerate(ends):
+        day = datetime.fromtimestamp(at)
+        tip = [f"{TREND_DAYS} days to {day:%d %b %Y}", ""] + [
+            f"{TOOLS.get(name, 'All tools')}: {percent(values[number])}" for name, values in series.items()]
+        out.append(mark("", (across(at) - slot / 2, top, slot, plot), "\n".join(tip)))
+        if (len(ends) - 1 - number) % every == 0:
+            out.append(f'<text x="{across(at):.1f}" y="{high - 8}" text-anchor="middle">{day:%d %b}</text>')
+    return "".join(out) + "</svg>"
+
+
+def percent(value):
+    return "too few" if value is None else f"{value:.0f}%"
+
+
 def html_table(head, rows):
     """A table. The first cell of a row can be a tool, which then gets its name and colour."""
     def cells(tag, values):
@@ -749,6 +841,55 @@ def html_table(head, rows):
 def section(title, note, svg, head, rows):
     return (f'<section><h2>{escape(title)}</h2><p>{escape(note)}</p><div class="plot">{svg}</div>'
             f"<details><summary>Show as a table</summary>{html_table(head, rows)}</details></section>")
+
+
+def trend(db, metric, now):
+    """The metric every week, for all tools together and for each one. None where there are too few cases."""
+    ends = [now - 7 * DAY * n for n in reversed(range(TREND_WEEKS))]
+    start = ends[0] - TREND_DAYS * DAY
+    used = {r["source"] for r in db.execute("SELECT DISTINCT source FROM prompts WHERE at >= ? AND at < ?", (start, now))}
+    tools = [tool for tool in TOOLS if tool in used] if metric in PER_TOOL else []
+    series = {}
+    for name, source in [("all", None), *((tool, tool) for tool in tools if len(tools) > 1)]:
+        found = [figures(db, end - TREND_DAYS * DAY, end, source)[1][metric] for end in ends]
+        series[name] = [value if cases >= ENOUGH else None for value, cases in found]
+    known = [n for n in range(len(ends)) if any(values[n] is not None for values in series.values())]
+    first = known[0] if known else len(ends)
+    return ends[first:], {name: values[first:] for name, values in series.items()}
+
+
+def habit_section(db, now):
+    """The one habit to work on now: the open trial, or else the first suggestion."""
+    patterns, trial = load_patterns(), open_trial(db)
+    if trial and trial["pattern"] in patterns:
+        name, end = trial["pattern"], trial["start"] + trial["days"] * DAY
+        pattern = patterns[name]
+        state = (f"Trial, day {int((now - trial['start']) // DAY) + 1} of {trial['days']}, until {date(end)}." if now < end
+                 else "The trial is over. Decide with `verdict keep` or `verdict drop`.")
+        numbers = compare_trial(db, trial, pattern, now)
+    else:
+        hits = [] if trial else suggestions(db, HABIT_DAYS, now)
+        if not hits:
+            return '<section class="wide"><h2>Your habit now</h2><p>Nothing stands out.</p></section>'
+        name, pattern, value = hits[0]
+        state = f"Suggested, not started yet. Start it with `try {name}`."
+        numbers = f"{METRICS[pattern['metric']]}: {show(value)} in the last {HABIT_DAYS} days, the line is {pattern['above']}%."
+    text = (f'<div><p>{escape(state.replace("`", ""))}</p><p class="do">{escape(pattern["you"])}</p>'
+            f'<p>{escape(pattern["why"])}</p><p>{escape(numbers)}</p></div>')
+    ends, series = trend(db, pattern["metric"], now)
+    if len(ends) < 2:
+        plot = "<div><p>Too few cases for a trend yet.</p></div>"
+    else:
+        names = {key: TOOLS.get(key, "All tools") for key in series}
+        keys = "".join(f'<span class="key {key}">{label}</span>' for key, label in names.items())
+        rows = [(f"{datetime.fromtimestamp(at):%d %b %Y}", *(percent(values[n]) for values in series.values()))
+                for n, at in enumerate(ends)]
+        svg = trend_lines(ends, series, pattern["above"], trial and (trial["start"], trial["start"] + trial["days"] * DAY))
+        plot = (f'<div><p>{escape(METRICS[pattern["metric"]])}. Lower is better. Each point covers the {TREND_DAYS} days before it. '
+                f'Above the dashed line, this habit is suggested.</p>'
+                f'<p>{keys}</p><div class="plot">{svg}</div>'
+                f'<details><summary>Show as a table</summary>{html_table([f"{TREND_DAYS} days to", *names.values()], rows)}</details></div>')
+    return f'<section class="wide"><h2>Your habit now: {escape(pattern["title"])}</h2><div class="split">{text}{plot}</div></section>'
 
 
 def chart_html(db, days, now):
@@ -812,13 +953,15 @@ def chart_html(db, days, now):
     end = '</main><p class="prompt cursor"></p>'
     if not (prompts or replies):
         return "".join(out) + "<section><p>Nothing here yet.</p></section>" + end
+    out.append(habit_section(db, now))
+
     def summary(name, asked, used):
         active = len({datetime.fromtimestamp(r["at"]).date() for r in asked})
         return (name, f"{len(asked):,}", f"{active} of {days}", show_in(used), short(tokens_out(used)) if used else "-",
                 show_cost(used, prices))
 
     by_tool = [grouped(rows, "source") for rows in (prompts, replies)]
-    out.append('<section class="wide"><h2>Per tool</h2>' + html_table(
+    out.append('<section class="wide total"><h2>Per tool</h2>' + html_table(
         ["Tool", "Prompts", "Active days", "Tokens in", "Tokens out", "Cost, estimate"],
         [*(summary(tool, by_tool[0].get(tool, []), by_tool[1].get(tool, [])) for tool in TOOLS),
          summary("Total", prompts, replies)]) + "</section>")
@@ -962,14 +1105,19 @@ def cmd_patterns(db, args, now):
         print(f"{name}\n  {pattern['title']}. {pattern['you']}")
 
 
+def start_trial(db, name, days, now):
+    db.execute("INSERT INTO trials (pattern, start, days) VALUES (?,?,?)", (name, now, days))
+    db.commit()
+
+
 def cmd_try(db, args, now):
     patterns, trial = load_patterns(), open_trial(db)
     if args.pattern not in patterns:
         sys.exit(f"Unknown pattern. Choose from: {', '.join(patterns)}")
     if trial:
         sys.exit(f"`{trial['pattern']}` is still running. One change at a time, or you cannot tell what helped.")
-    db.execute("INSERT INTO trials (pattern, start, days) VALUES (?,?,?)", (args.pattern, now, args.days))
-    db.commit()
+    start_trial(db, args.pattern, args.days, now)
+    save_chart(db, CHART_DAYS, now)
     pattern = patterns[args.pattern]
     print(f"{pattern['title']}, until {date(now + args.days * DAY)}.\nYou: {pattern['you']}")
     if pattern.get("agent"):
@@ -991,6 +1139,7 @@ def cmd_verdict(db, args, now):
         sys.exit(f"The trial runs until {date(end)}. Add --early to decide now.")
     db.execute("UPDATE trials SET verdict = ?, ended = ? WHERE id = ?", (args.verdict, now, trial["id"]))
     db.commit()
+    save_chart(db, CHART_DAYS, now)
     print(f"`{trial['pattern']}`: {args.verdict}. Run `apply` to update your agent's instructions.")
 
 
@@ -1013,25 +1162,43 @@ def cmd_apply(db, args, now):
     print("Saved.")
 
 
+def weekly_message(db, now):
+    """What to do now, for the notification. It has to make sense without opening the review.
+    Starts a trial of the first suggestion when none is open. The verdict and `apply` stay with the user."""
+    patterns, trial, out = load_patterns(), open_trial(db), []
+    if trial and trial["pattern"] in patterns:
+        pattern = patterns[trial["pattern"]]
+        if now >= trial["start"] + trial["days"] * DAY:
+            out.append(f"{pattern['title']} is ready for `verdict`. {compare_trial(db, trial, pattern, now)}")
+        else:
+            out.append(f"Still trying: {pattern['title']}. {pattern['you']}")
+    elif not trial:
+        for name, pattern, _ in suggestions(db, HABIT_DAYS, now)[:1]:
+            start_trial(db, name, TRIAL_DAYS, now)
+            out.append(f"New trial until {date(now + TRIAL_DAYS * DAY)}: {pattern['title']}. {pattern['you']} "
+                       "Not now? `verdict drop --early`.")
+    if due_recalls(db, now):
+        out.append("Something to `recall`.")
+    return " ".join(out) or "Nothing stands out this week."
+
+
+def notify(message):
+    print(message)
+    if sys.platform == "darwin":  # the message is an argument, so its quotes cannot break the script
+        subprocess.run(["osascript", "-e", "on run argv", "-e",
+                        'display notification (item 1 of argv) with title "Familiaris"', "-e", "end run", message],
+                       check=False)
+
+
 def cmd_daily(db, args, now):
     collect(db)
-    save_chart(db, CHART_DAYS, now)
-    saved = sorted((home() / "reviews").glob("*.md"))
-    waiting = []
+    message, saved = "", sorted((home() / "reviews").glob("*.md"))
     if not saved or now - saved[-1].stat().st_mtime >= 7 * DAY:
+        message = weekly_message(db, now)  # first, so that the review shows a trial that starts now
         save_review(review_text(db, 7, now), now)
-        waiting.append("a new review")
-        trial = open_trial(db)
-        if trial and now >= trial["start"] + trial["days"] * DAY:
-            waiting.append("a trial to judge")
-        if due_recalls(db, now):
-            waiting.append("something to recall")
-    if waiting:
-        message = "Waiting for you: " + ", ".join(waiting) + "."
-        print(message)
-        if sys.platform == "darwin":
-            subprocess.run(["osascript", "-e", f'display notification "{message}" with title "Familiaris"'],
-                           check=False)
+    save_chart(db, CHART_DAYS, now)  # after the weekly part, so that the page shows the new trial
+    if message:
+        notify(message)
 
 
 def cmd_schedule(db, args, now):
@@ -1090,7 +1257,7 @@ def main(argv=None):
     add("patterns", cmd_patterns, "list the changes you can try")
     trying = add("try", cmd_try, "start a trial of one pattern")
     trying.add_argument("pattern")
-    trying.add_argument("--days", type=positive, default=14)
+    trying.add_argument("--days", type=positive, default=TRIAL_DAYS)
     verdict = add("verdict", cmd_verdict, "compare before and during, then keep or drop")
     verdict.add_argument("verdict", nargs="?", choices=["keep", "drop"])
     verdict.add_argument("--early", action="store_true")
@@ -1098,7 +1265,7 @@ def main(argv=None):
     applying.add_argument("--to", default="~/.claude/CLAUDE.md")
     applying.add_argument("--write", action="store_true")
     add("recall", cmd_recall, "answer your own questions from a month ago")
-    add("daily", cmd_daily, "collect, refresh the chart page, and review once a week (for the schedule)")
+    add("daily", cmd_daily, "collect, refresh the chart page, and once a week review and start a trial (for the schedule)")
     schedule = add("schedule", cmd_schedule, "run `daily` automatically (macOS)")
     schedule.add_argument("--write", action="store_true")
     schedule.add_argument("--remove", action="store_true")

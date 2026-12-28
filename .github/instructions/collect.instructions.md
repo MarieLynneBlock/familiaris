@@ -23,8 +23,14 @@ applyTo: "familiaris.py"
   a log you cannot read; do not guess what a field means. To learn a format,
   use made-up examples or ask the user. Do not open their real logs.
 
-A new source needs a reader, a line in `sources` or `usage_sources`, a test with a made-up log and
-a row in the README table "What it reads".
+A new source needs a reader, a line in `sources` or `usage_sources`, a name in `TOOLS`, a colour and
+bar patterns in `chart.html`, a test with a made-up log and a row in the README table "What it reads".
 
 A new metric needs an entry in `METRICS` and one with the same key in `figures`.
 It is a percentage where lower is better.
+
+- `figures` also runs for one tool at a time. A metric about the whole day or about notes
+  says nothing per tool: leave it out of `PER_TOOL`.
+- Suggestions look back `HABIT_DAYS` and need `ENOUGH` cases. Count something that happens
+  often enough, or the metric can never lead to a suggestion.
+- A metric must work without notes where it can. The user wants the loop to run by itself.
