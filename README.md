@@ -70,7 +70,11 @@ After a `verdict drop`, run `apply` again to take the instruction out.
 On macOS, this collects every day at 17:00 and refreshes the dashboard. Once a week it
 writes a review and sends a notification with the one thing to do now. When no trial is
 open, it starts one with the first suggestion and tells you what to do. Later it reminds you of
-the trial and shows its result. You need no notes for this, and you do not have to open the review:
+the trial and shows its result. You need no notes for this, and you do not have to open the review.
+
+It also reminds you of the two steps that you do yourself. If you worked with AI in the last day and
+wrote no note for three days, it asks for one, each day until you do. When a question has
+waited a month, it tells you to run `recall`.
 
 ```bash
 uv run familiaris.py schedule           # shows what it would install
@@ -81,8 +85,8 @@ uv run familiaris.py schedule --remove
 Collect regularly: tools may clean up old logs, and what is gone cannot be
 counted. What was collected stays.
 
-Notes, recall and verdicts are not automated. Those are the parts you have to
-do yourself. The next trial starts only after your verdict on the last one; to stop one you do not
+Notes, recall and verdicts are not automated, apart from the reminders. Those are the parts
+you have to do yourself. The next trial starts only after your verdict on the last one; to stop one you do not
 want, use `verdict drop --early`. The schedule never changes your agent's instructions:
 that takes `apply --write`.
 

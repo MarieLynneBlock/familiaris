@@ -327,6 +327,42 @@ class Loop(Case):
         self.assertIn("Trial `restate-first` runs until", review.read_text(encoding="utf-8"))
         self.assertFalse((self.folder / ".claude/CLAUDE.md").exists())
 
+    def test_note_message_needs_work_and_no_recent_note(self):
+        self.assertEqual(f.note_message(self.db, NOON), "")
+        self.add(1, NOON - f.DAY - 60)
+        self.assertEqual(f.note_message(self.db, NOON), "")  # that was not in the last day
+        self.add(2, NOON - 60)
+        self.assertIn("Run `note`", f.note_message(self.db, NOON))
+        self.db.execute("INSERT INTO notes (at, question) VALUES (?, '')", (NOON - 2 * f.DAY - 120,))
+        self.assertEqual(f.note_message(self.db, NOON), "")
+        self.assertIn("Run `note`", f.note_message(self.db, NOON + f.DAY - 90))
+
+    def test_recall_message_comes_once(self):
+        self.db.execute("INSERT INTO notes (at, question) VALUES (?, 'Why owls?')", (NOON,))
+        due = NOON + f.RECALL_AFTER * f.DAY
+        self.assertEqual(f.recall_message(self.db, due - 60), "")
+        self.assertIn("Run `recall`", f.recall_message(self.db, due + 60))
+        self.assertNotIn("owls", f.recall_message(self.db, due + 60))
+        self.assertEqual(f.recall_message(self.db, due + f.DAY + 60), "")
+
+    def test_daily_sends_the_reminders_apart_from_the_weekly_message(self):
+        now = datetime.now().timestamp()
+        self.add(1, now - 60)
+        self.db.execute("INSERT INTO notes (at, question) VALUES (?, 'Why owls?')", (now - f.RECALL_AFTER * f.DAY - 60,))
+        self.db.commit()
+        with mock.patch.object(f, "notify") as notify:
+            self.run_command("daily")
+            weekly = [call.args[0] for call in notify.call_args_list]
+            notify.reset_mock()
+            self.run_command("daily")
+            daily = [call.args[0] for call in notify.call_args_list]
+        self.assertEqual(len(weekly), 2)
+        self.assertIn("Something to `recall`.", weekly[0])
+        self.assertIn("Run `note`", weekly[1])
+        self.assertEqual(len(daily), 2)
+        self.assertIn("Run `recall`", daily[0])
+        self.assertIn("Run `note`", daily[1])
+
     def test_trial_from_start_to_dropped(self):
         target = self.folder / "CLAUDE.md"
         target.write_text("# Mine\n", encoding="utf-8")
