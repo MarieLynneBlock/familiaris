@@ -65,11 +65,16 @@ uv run familiaris.py apply --to ~/.copilot/copilot-instructions.md --write
 
 After a `verdict drop`, run `apply` again to take the instruction out.
 
+A trial remembers when `apply` first put its instruction in place, or found it there. If that never
+happened, or came more than a day after the start, the result says so: it may show only what you
+did yourself. It keeps the time, not the file, so it does not know which of your tools have it.
+
 ## Let it run by itself
 
 On macOS, this collects every day at 17:00 and refreshes the dashboard. Once a week it
 writes a review and sends a notification with the one thing to do now. When no trial is
-open, it starts one with the first suggestion and tells you what to do. Later it reminds you of
+open, it starts one with the first suggestion and tells you what to do. If your agent has a part in it,
+a second notification asks you to run `apply`, each week until you do. Later it reminds you of
 the trial and shows its result. You need no notes for this, and you do not have to open the review.
 
 It also reminds you of the two steps that you do yourself. If you worked with AI in the last day and
