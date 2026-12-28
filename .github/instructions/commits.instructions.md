@@ -31,8 +31,10 @@ house rule: `feature` instead of `feat`. Bugs are always `fix`, never `bug`.
 
 ## Writing the message
 
-- Scope: the part being changed, such as `collect`, `patterns` or `readme`. Leave it out if nothing fits.
-- Description: imperative, lowercase first word, no full stop.
+- Scope: the part being changed, such as `collect`, `patterns` or `readme`.
+  Always give one. For a first commit, use the main part of the project.
+- Description: imperative, lowercase first word, no full stop. Start with a plain
+  verb such as `add`, `fix` or `explain`, and name what changed. No taglines.
 - Keep the first line under 100 characters.
 - Add a body only when the reason is not clear from the first line.
 - Breaking change: put `!` before the colon and explain it in a
