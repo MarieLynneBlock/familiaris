@@ -1,5 +1,5 @@
 title = "No night spells"
 why = "Late prompts are easy to start and hard to judge."
-you = "After 22:00, write the task down for tomorrow instead of prompting it."
+you = "If it is after 22:00, write the task down for tomorrow instead of prompting it."
 metric = "late"
 above = 15
