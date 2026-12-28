@@ -33,6 +33,7 @@ LONG_STRETCH = 2 * 3600
 LATE_FROM, LATE_UNTIL = 22, 6
 ENOUGH = 10              # below this many cases, a percentage says nothing
 RECALL_AFTER = 30        # days
+NOTE_AFTER = 3           # days without a note before `daily` asks for one
 TRIAL_DAYS = 14
 HABIT_DAYS = 28          # suggestions look back this far, because a week holds too few cases
 CHART_DAYS = 30
@@ -1182,6 +1183,22 @@ def weekly_message(db, now):
     return " ".join(out) or "Nothing stands out this week."
 
 
+def note_message(db, now):
+    """Ask for a note after a day with AI, unless there is a recent one. Writing it stays with the user."""
+    worked = db.execute("SELECT 1 FROM prompts WHERE at > ? AND at <= ?", (now - DAY, now)).fetchone()
+    noted = db.execute("SELECT 1 FROM notes WHERE at > ?", (now - NOTE_AFTER * DAY,)).fetchone()
+    if not worked or noted:
+        return ""
+    return "You worked with AI in the last day. What should you still know in a month? Run `note`."
+
+
+def recall_message(db, now):
+    """Only for a question that came due in the last day. The weekly message repeats the ones still waiting."""
+    if any(note["at"] > now - (RECALL_AFTER + 1) * DAY for note in due_recalls(db, now)):
+        return "A question from a month ago is ready. Run `recall`."
+    return ""
+
+
 def notify(message):
     print(message)
     if sys.platform == "darwin":  # the message is an argument, so its quotes cannot break the script
@@ -1197,8 +1214,10 @@ def cmd_daily(db, args, now):
         message = weekly_message(db, now)  # first, so that the review shows a trial that starts now
         save_review(review_text(db, 7, now), now)
     save_chart(db, CHART_DAYS, now)  # after the weekly part, so that the page shows the new trial
-    if message:
-        notify(message)
+    # Apart from the weekly message, because macOS cuts off a long notification.
+    for text in (message or recall_message(db, now), note_message(db, now)):
+        if text:
+            notify(text)
 
 
 def cmd_schedule(db, args, now):
@@ -1265,7 +1284,7 @@ def main(argv=None):
     applying.add_argument("--to", default="~/.claude/CLAUDE.md")
     applying.add_argument("--write", action="store_true")
     add("recall", cmd_recall, "answer your own questions from a month ago")
-    add("daily", cmd_daily, "collect, refresh the chart page, and once a week review and start a trial (for the schedule)")
+    add("daily", cmd_daily, "collect, refresh the chart page, remind you of notes, and once a week review and start a trial (for the schedule)")
     schedule = add("schedule", cmd_schedule, "run `daily` automatically (macOS)")
     schedule.add_argument("--write", action="store_true")
     schedule.add_argument("--remove", action="store_true")
