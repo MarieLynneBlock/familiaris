@@ -305,11 +305,26 @@ class Loop(Case):
         now = NOON + 4 * 3600
         self.assertEqual(f.weekly_message(self.db, now), "Nothing stands out this week.")
         self.long_days(12)
-        self.assertIn("`try off-the-lead`", f.weekly_message(self.db, now))
-        self.db.execute("INSERT INTO trials (pattern, start, days) VALUES ('off-the-lead', ?, 14)", (now - f.DAY,))
+        self.assertIn("New trial until 24 Mar 2026: Off the lead.", f.weekly_message(self.db, now))
+        self.assertEqual(f.open_trial(self.db)["pattern"], "off-the-lead")
         self.assertIn("Still trying: Off the lead.", f.weekly_message(self.db, now))
         self.db.execute("UPDATE trials SET start = ?", (now - 14 * f.DAY,))
         self.assertIn("ready for `verdict`", f.weekly_message(self.db, now))
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM trials").fetchone()[0], 1)  # it waits for the verdict
+        self.db.execute("UPDATE trials SET verdict = 'drop'")
+        self.assertEqual(f.weekly_message(self.db, now), "Nothing stands out this week.")
+
+    def test_daily_starts_a_trial_and_leaves_the_instructions_alone(self):
+        now = datetime.now().timestamp()
+        for number in range(f.ENOUGH):
+            self.add(number, now - 60 - number, correction=1)
+        self.db.commit()
+        with mock.patch.object(f.subprocess, "run"):
+            self.assertIn("New trial until", self.run_command("daily"))
+        self.assertEqual(f.open_trial(self.db)["pattern"], "restate-first")
+        [review] = (self.folder / "data/reviews").glob("*.md")
+        self.assertIn("Trial `restate-first` runs until", review.read_text(encoding="utf-8"))
+        self.assertFalse((self.folder / ".claude/CLAUDE.md").exists())
 
     def test_trial_from_start_to_dropped(self):
         target = self.folder / "CLAUDE.md"

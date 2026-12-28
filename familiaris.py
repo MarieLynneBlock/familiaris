@@ -33,6 +33,7 @@ LONG_STRETCH = 2 * 3600
 LATE_FROM, LATE_UNTIL = 22, 6
 ENOUGH = 10              # below this many cases, a percentage says nothing
 RECALL_AFTER = 30        # days
+TRIAL_DAYS = 14
 HABIT_DAYS = 28          # suggestions look back this far, because a week holds too few cases
 CHART_DAYS = 30
 
@@ -1007,14 +1008,18 @@ def cmd_patterns(db, args, now):
         print(f"{name}\n  {pattern['title']}. {pattern['you']}")
 
 
+def start_trial(db, name, days, now):
+    db.execute("INSERT INTO trials (pattern, start, days) VALUES (?,?,?)", (name, now, days))
+    db.commit()
+
+
 def cmd_try(db, args, now):
     patterns, trial = load_patterns(), open_trial(db)
     if args.pattern not in patterns:
         sys.exit(f"Unknown pattern. Choose from: {', '.join(patterns)}")
     if trial:
         sys.exit(f"`{trial['pattern']}` is still running. One change at a time, or you cannot tell what helped.")
-    db.execute("INSERT INTO trials (pattern, start, days) VALUES (?,?,?)", (args.pattern, now, args.days))
-    db.commit()
+    start_trial(db, args.pattern, args.days, now)
     pattern = patterns[args.pattern]
     print(f"{pattern['title']}, until {date(now + args.days * DAY)}.\nYou: {pattern['you']}")
     if pattern.get("agent"):
@@ -1059,7 +1064,8 @@ def cmd_apply(db, args, now):
 
 
 def weekly_message(db, now):
-    """What to do now, for the notification. It has to make sense without opening the review."""
+    """What to do now, for the notification. It has to make sense without opening the review.
+    Starts a trial of the first suggestion when none is open. The verdict and `apply` stay with the user."""
     patterns, trial, out = load_patterns(), open_trial(db), []
     if trial and trial["pattern"] in patterns:
         pattern = patterns[trial["pattern"]]
@@ -1069,7 +1075,9 @@ def weekly_message(db, now):
             out.append(f"Still trying: {pattern['title']}. {pattern['you']}")
     elif not trial:
         for name, pattern, _ in suggestions(db, HABIT_DAYS, now)[:1]:
-            out.append(f"{pattern['title']}: {pattern['you']} To test it: `try {name}`.")
+            start_trial(db, name, TRIAL_DAYS, now)
+            out.append(f"New trial until {date(now + TRIAL_DAYS * DAY)}: {pattern['title']}. {pattern['you']} "
+                       "Not now? `verdict drop --early`.")
     if due_recalls(db, now):
         out.append("Something to `recall`.")
     return " ".join(out) or "Nothing stands out this week."
@@ -1088,8 +1096,9 @@ def cmd_daily(db, args, now):
     save_chart(db, CHART_DAYS, now)
     saved = sorted((home() / "reviews").glob("*.md"))
     if not saved or now - saved[-1].stat().st_mtime >= 7 * DAY:
+        message = weekly_message(db, now)  # first, so that the review shows a trial that starts now
         save_review(review_text(db, 7, now), now)
-        notify(weekly_message(db, now))
+        notify(message)
 
 
 def cmd_schedule(db, args, now):
@@ -1148,7 +1157,7 @@ def main(argv=None):
     add("patterns", cmd_patterns, "list the changes you can try")
     trying = add("try", cmd_try, "start a trial of one pattern")
     trying.add_argument("pattern")
-    trying.add_argument("--days", type=positive, default=14)
+    trying.add_argument("--days", type=positive, default=TRIAL_DAYS)
     verdict = add("verdict", cmd_verdict, "compare before and during, then keep or drop")
     verdict.add_argument("verdict", nargs="?", choices=["keep", "drop"])
     verdict.add_argument("--early", action="store_true")
@@ -1156,7 +1165,7 @@ def main(argv=None):
     applying.add_argument("--to", default="~/.claude/CLAUDE.md")
     applying.add_argument("--write", action="store_true")
     add("recall", cmd_recall, "answer your own questions from a month ago")
-    add("daily", cmd_daily, "collect, refresh the chart page, and review once a week (for the schedule)")
+    add("daily", cmd_daily, "collect, refresh the chart page, and once a week review and start a trial (for the schedule)")
     schedule = add("schedule", cmd_schedule, "run `daily` automatically (macOS)")
     schedule.add_argument("--write", action="store_true")
     schedule.add_argument("--remove", action="store_true")

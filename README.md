@@ -42,7 +42,7 @@ It shows the time of its last update; run `chart` to refresh it.
 | Look back | `diary` | Shows each day: how much AI you used, with which tools, what it would cost, and your notes |
 | See | `chart` | Opens the dashboard, which compares your tools |
 | Look | `review` | Shows the figures and at most three patterns worth trying |
-| Change | `try brief-first` | Starts a 14-day trial of one pattern |
+| Change | `try brief-first` | Starts a 14-day trial of one pattern. The schedule can do this for you |
 | Implement | `apply` | Puts the pattern in your agent's instructions |
 | Judge | `verdict`, then `verdict keep` or `verdict drop` | Compares the trial with the same number of days before it |
 | Remember | `recall` | Asks your own questions back after 30 days |
@@ -63,9 +63,9 @@ After a `verdict drop`, run `apply` again to take the instruction out.
 ## Let it run by itself
 
 On macOS, this collects every day at 17:00 and refreshes the dashboard. Once a week it
-writes a review and sends a notification with the one thing to do now: a habit
-to try, a reminder of the running trial, or its result. You need no notes for this, and you
-do not have to open the review:
+writes a review and sends a notification with the one thing to do now. When no trial is
+open, it starts one with the first suggestion and tells you what to do. Later it reminds you of
+the trial and shows its result. You need no notes for this, and you do not have to open the review:
 
 ```bash
 uv run familiaris.py schedule           # shows what it would install
@@ -77,7 +77,9 @@ Collect regularly: tools may clean up old logs, and what is gone cannot be
 counted. What was collected stays.
 
 Notes, recall and verdicts are not automated. Those are the parts you have to
-do yourself.
+do yourself. The next trial starts only after your verdict on the last one; to stop one you do not
+want, use `verdict drop --early`. The schedule never changes your agent's instructions:
+that takes `apply --write`.
 
 ## The experiment
 
