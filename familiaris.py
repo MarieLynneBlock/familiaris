@@ -95,7 +95,7 @@ def open_db() -> sqlite3.Connection:
             question TEXT, answer TEXT, recalled TEXT, recalled_at REAL);
         CREATE TABLE IF NOT EXISTS trials (
             id INTEGER PRIMARY KEY, pattern TEXT, start REAL, days INTEGER,
-            verdict TEXT, ended REAL);
+            verdict TEXT, ended REAL, applied REAL);
         CREATE TABLE IF NOT EXISTS replies (
             id TEXT PRIMARY KEY, source TEXT, session TEXT, at REAL, model TEXT, fast INTEGER,
             input INTEGER, cache_read INTEGER, cache_5m INTEGER, cache_1h INTEGER, output INTEGER,
@@ -103,6 +103,8 @@ def open_db() -> sqlite3.Connection:
     """)
     if "credits" not in [column["name"] for column in db.execute("PRAGMA table_info(replies)")]:
         db.execute("ALTER TABLE replies ADD COLUMN credits REAL")
+    if "applied" not in [column["name"] for column in db.execute("PRAGMA table_info(trials)")]:
+        db.execute("ALTER TABLE trials ADD COLUMN applied REAL")
     return db
 
 
@@ -537,6 +539,18 @@ def due_recalls(db, now):
                       "ORDER BY at", (now - RECALL_AFTER * DAY,)).fetchall()
 
 
+def agent_part(trial, pattern):
+    """A warning when the agent did not have its instruction for the whole trial, as far as `apply` knows."""
+    if not pattern.get("agent"):
+        return ""
+    if trial["applied"] is None:
+        return " No `apply` is recorded for your agent's part, so this may show only what you did yourself."
+    if trial["applied"] - trial["start"] > DAY:
+        return (f" Your agent's part is recorded from {date(trial['applied'])}, "
+                "so the first days may show only what you did yourself.")
+    return ""
+
+
 def compare_trial(db, trial, pattern, now):
     span = trial["days"] * DAY
     before = figures(db, trial["start"] - span, trial["start"])[1][pattern["metric"]]
@@ -544,7 +558,7 @@ def compare_trial(db, trial, pattern, now):
     text = f"{METRICS[pattern['metric']]}: {show(before)} before, {show(after)} during."
     if min(before[1], after[1]) < ENOUGH:
         text += " Too few cases to say anything."
-    return text
+    return text + agent_part(trial, pattern)
 
 
 def suggestions(db, days, now):
@@ -876,7 +890,7 @@ def habit_section(db, now):
         state = f"Suggested, not started yet. Start it with `try {name}`."
         numbers = f"{METRICS[pattern['metric']]}: {show(value)} in the last {HABIT_DAYS} days, the line is {pattern['above']}%."
     text = (f'<div><p>{escape(state.replace("`", ""))}</p><p class="do">{escape(pattern["you"])}</p>'
-            f'<p>{escape(pattern["why"])}</p><p>{escape(numbers)}</p></div>')
+            f'<p>{escape(pattern["why"])}</p><p>{escape(numbers.replace("`", ""))}</p></div>')
     ends, series = trend(db, pattern["metric"], now)
     if len(ends) < 2:
         plot = "<div><p>Too few cases for a trend yet.</p></div>"
@@ -1144,6 +1158,16 @@ def cmd_verdict(db, args, now):
     print(f"`{trial['pattern']}`: {args.verdict}. Run `apply` to update your agent's instructions.")
 
 
+def record_applied(db, now):
+    """Remember when the open trial's instruction was first seen in a file. Only the time, not which file."""
+    trial, patterns = open_trial(db), load_patterns()
+    if (trial and trial["applied"] is None and now < trial["start"] + trial["days"] * DAY
+            and patterns.get(trial["pattern"], {}).get("agent")):
+        db.execute("UPDATE trials SET applied = ? WHERE id = ?", (now, trial["id"]))
+        db.commit()
+        save_chart(db, CHART_DAYS, now)
+
+
 def cmd_apply(db, args, now):
     path = Path(args.to).expanduser().resolve()
     old = path.read_text(encoding="utf-8") if path.exists() else ""
@@ -1152,6 +1176,7 @@ def cmd_apply(db, args, now):
     except ValueError as error:
         sys.exit(f"{path}: {error}")
     if new == old:
+        record_applied(db, now)
         print(f"{path} is up to date.")
         return
     print("".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True), str(path), str(path))))
@@ -1160,6 +1185,7 @@ def cmd_apply(db, args, now):
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(new, encoding="utf-8")
+    record_applied(db, now)
     print("Saved.")
 
 
@@ -1181,6 +1207,15 @@ def weekly_message(db, now):
     if due_recalls(db, now):
         out.append("Something to `recall`.")
     return " ".join(out) or "Nothing stands out this week."
+
+
+def apply_message(db, now):
+    """While a trial runs without its instruction. Installing it stays with the user."""
+    trial, patterns = open_trial(db), load_patterns()
+    if (not trial or trial["applied"] is not None or now >= trial["start"] + trial["days"] * DAY
+            or not patterns.get(trial["pattern"], {}).get("agent")):
+        return ""
+    return f"Your agent has a part in {patterns[trial['pattern']]['title']} too. Run `apply` to put it in its instructions."
 
 
 def note_message(db, now):
@@ -1215,7 +1250,7 @@ def cmd_daily(db, args, now):
         save_review(review_text(db, 7, now), now)
     save_chart(db, CHART_DAYS, now)  # after the weekly part, so that the page shows the new trial
     # Apart from the weekly message, because macOS cuts off a long notification.
-    for text in (message or recall_message(db, now), note_message(db, now)):
+    for text in (message or recall_message(db, now), message and apply_message(db, now), note_message(db, now)):
         if text:
             notify(text)
 

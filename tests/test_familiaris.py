@@ -320,7 +320,9 @@ class Loop(Case):
             self.add(number, now - 60 - number, correction=1)
         self.db.commit()
         with mock.patch.object(f.subprocess, "run"):
-            self.assertIn("New trial until", self.run_command("daily"))
+            text = self.run_command("daily")
+        self.assertIn("New trial until", text)
+        self.assertIn("Run `apply`", text)
         self.assertEqual(f.open_trial(self.db)["pattern"], "restate-first")
         self.assertIn("Trial, day 1 of 14", (self.folder / "data/chart.html").read_text(encoding="utf-8"))
         [review] = (self.folder / "data/reviews").glob("*.md")
@@ -378,6 +380,53 @@ class Loop(Case):
         self.run_command("verdict", "drop", "--early")
         self.run_command("apply", "--to", str(target), "--write")
         self.assertEqual(target.read_text(), "# Mine\n")
+
+    def test_a_trial_knows_when_its_instruction_was_applied(self):
+        target = self.folder / "CLAUDE.md"
+        pattern = f.load_patterns()["brief-first"]
+        applied = lambda: f.open_trial(self.db)["applied"]  # noqa: E731
+        result = lambda: f.compare_trial(self.db, f.open_trial(self.db), pattern, datetime.now().timestamp())  # noqa: E731
+        self.run_command("try", "brief-first")
+        self.run_command("apply", "--to", str(target))
+        self.assertIsNone(applied())  # it was only shown
+        self.assertIn("No `apply` is recorded", result())
+        self.run_command("apply", "--to", str(target), "--write")
+        first = applied()
+        self.assertIsNotNone(first)
+        self.assertNotIn("your", result().lower())
+        self.run_command("apply", "--to", str(target))
+        self.assertEqual(applied(), first)
+        self.db.execute("UPDATE trials SET applied = NULL")
+        self.db.commit()
+        self.run_command("apply", "--to", str(target))  # already in the file
+        self.assertIsNotNone(applied())
+        self.db.execute("UPDATE trials SET start = start - ?", (3 * f.DAY,))
+        self.db.commit()
+        self.assertIn("is recorded from", result())
+        self.db.execute("UPDATE trials SET applied = NULL, start = start - ?", (14 * f.DAY,))
+        self.db.commit()
+        self.run_command("apply", "--to", str(target))
+        self.assertIsNone(applied())  # after the trial it is too late to count
+
+    def test_apply_message_only_while_the_agent_misses_its_part(self):
+        self.assertEqual(f.apply_message(self.db, NOON), "")
+        f.start_trial(self.db, "off-the-lead", 14, NOON)  # this one has no part for the agent
+        self.assertEqual(f.apply_message(self.db, NOON), "")
+        self.assertNotIn("apply", f.compare_trial(self.db, f.open_trial(self.db), f.load_patterns()["off-the-lead"], NOON))
+        self.db.execute("UPDATE trials SET pattern = 'brief-first'")
+        self.assertIn("Run `apply`", f.apply_message(self.db, NOON))
+        self.assertEqual(f.apply_message(self.db, NOON + 14 * f.DAY), "")
+        self.db.execute("UPDATE trials SET applied = ?", (NOON,))
+        self.assertEqual(f.apply_message(self.db, NOON), "")
+
+    def test_an_older_database_keeps_its_trials(self):
+        self.db.execute("DROP TABLE trials")
+        self.db.execute("CREATE TABLE trials (id INTEGER PRIMARY KEY, pattern TEXT, start REAL, days INTEGER, verdict TEXT, ended REAL)")
+        self.db.execute("INSERT INTO trials (pattern, start, days) VALUES ('brief-first', ?, 14)", (NOON,))
+        self.db.commit()
+        with contextlib.closing(f.open_db()) as db:
+            self.assertEqual(f.open_trial(db)["pattern"], "brief-first")
+            self.assertIn("Run `apply`", f.apply_message(db, NOON))
 
     def test_apply_keeps_the_rest_and_refuses_damaged_markers(self):
         text = f.with_block("before\n", ["one"]) + "after\n"
