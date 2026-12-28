@@ -6,6 +6,8 @@ you start, unless it is already in your context. It lists which file in
 
 The critical rules, for tools that cannot open it:
 
+- This book has its own git repository and GitHub remote. Commit and push from this
+  folder only, and never add it to the parent `bibliotheca` repository.
 - This repository is public. Never put the user's diary, figures or real logs in
   it, or anything derived from them. Do not open `~/.familiaris` or
   `diary.md` unless asked. `diary.md` is private and ignored by git: never commit it.
