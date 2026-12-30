@@ -5,6 +5,8 @@ applyTo: "**"
 
 # Branches
 
+<!-- shared: the same in every book. Change it in bibliotheca first, then copy it to each book. -->
+
 - Work on a branch, not on `main`.
 - Name: `type/short-topic`. Use the types in
   [commits.instructions.md](commits.instructions.md), plus:
@@ -14,9 +16,12 @@ applyTo: "**"
   only for real documentation, not for every Markdown file.
 - Pick the type of the branch's main change. Its commits can have other types.
 - Lowercase letters, digits and single hyphens only. Dots only in version numbers.
-- Put an issue number first, if there is one: `fix/issue-12-late-prompts`.
+- Put an issue number first, if there is one: `fix/issue-12-short-topic`.
 - No tool names as a prefix, such as `claude/` or `copilot/`.
 - One topic per branch.
 
-Examples: `feature/add-break-pattern`, `docs/recall-guide`,
-`fix/copilot-log-format`.
+<!-- own: what follows belongs to this book: its scopes, examples and extra rules. -->
+
+## In this book
+
+Examples: `feature/add-break-pattern`, `docs/recall-guide` and `fix/copilot-log-format`.

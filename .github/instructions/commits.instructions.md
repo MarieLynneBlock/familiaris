@@ -5,6 +5,8 @@ applyTo: "**"
 
 # Commits
 
+<!-- shared: the same in every book. Change it in bibliotheca first, then copy it to each book. -->
+
 Format: `type(scope): description`. This is
 [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/), with one
 house rule: `feature` instead of `feat`. Bugs are always `fix`, never `bug`.
@@ -31,8 +33,8 @@ house rule: `feature` instead of `feat`. Bugs are always `fix`, never `bug`.
 
 ## Writing the message
 
-- Scope: the part being changed, such as `collect`, `patterns` or `readme`.
-  Always give one. For a first commit, use the main part of the project.
+- Scope: the part being changed. Always give one. For a first commit, use the main
+  part of the project.
 - Description: imperative, lowercase first word, no full stop. Start with a plain
   verb such as `add`, `fix` or `explain`, and name what changed. No taglines.
 - Keep the first line under 100 characters.
@@ -41,11 +43,17 @@ house rule: `feature` instead of `feat`. Bugs are always `fix`, never `bug`.
   `BREAKING CHANGE:` footer.
 - Revert: `revert: <first line of the reverted commit>`, with its hash in the body.
 - Keep commits small and focused: one change each.
-- No AI attribution, such as `Co-Authored-By` lines, also when your tool adds them
-  by default. The pre-push hook stops these commits. Rewrite them; never skip the
-  hook with `--no-verify`.
+- No AI attribution, such as `Co-Authored-By` lines.
 
-## Examples
+<!-- own: what follows belongs to this book: its scopes, examples and extra rules. -->
+
+## In this book
+
+- Scopes: such as `collect`, `patterns` or `readme`.
+- No AI attribution also when your tool adds it by default. The pre-push hook stops these
+  commits. Rewrite them; never skip the hook with `--no-verify`.
+
+Examples:
 
 - `feature(patterns): add a pattern for long stretches`
 - `fix(collect): skip prompts sent by a script`
